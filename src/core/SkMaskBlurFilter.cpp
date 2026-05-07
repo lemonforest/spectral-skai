@@ -17,6 +17,10 @@
 #include "src/core/SkColorPriv.h"
 #include "src/core/SkGaussFilter.h"
 
+#if defined(SK_SPECTRAL_BLUR)
+#include "src/core/SkSpectralBlur.h"
+#endif
+
 #include <cmath>
 #include <climits>
 
@@ -967,6 +971,14 @@ SkIPoint SkMaskBlurFilter::blur(const SkMask& src, SkMaskBuilder* dst) const {
     if (fSigmaW < 2.0 && fSigmaH < 2.0) {
         return small_blur(fSigmaW, fSigmaH, src, dst);
     }
+
+#if defined(SK_SPECTRAL_BLUR)
+    // Spectral path covers kA8 only; other formats fall through to the
+    // FPU-ref Gaussian (which doubles as the parity baseline).
+    if (src.fFormat == SkMask::kA8_Format) {
+        return SkSpectralMaskBlurA8(fSigmaW, fSigmaH, src, dst);
+    }
+#endif
 
     // 1024 is a place holder guess until more analysis can be done.
     SkSTArenaAlloc<1024> alloc;
