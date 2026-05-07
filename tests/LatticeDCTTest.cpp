@@ -53,23 +53,23 @@ void direct_dct2_reference(const double* in, double* out, int N) {
 
 DEF_TEST(SkRadix2FFT_RoundTrip, reporter) {
     for (int N : {2, 4, 8, 16, 32, 64, 128}) {
-        skia_private::AutoTMalloc<SkComplex> orig(N);
-        skia_private::AutoTMalloc<SkComplex> work(N);
+        skia_private::AutoTMalloc<double> origRe(N), origIm(N);
+        skia_private::AutoTMalloc<double> workRe(N), workIm(N);
 
-        // Deterministic input.
         for (int i = 0; i < N; ++i) {
-            orig[i].re = std::sin(0.13 * i + 0.7);
-            orig[i].im = std::cos(0.21 * i + 0.3);
-            work[i] = orig[i];
+            origRe[i] = std::sin(0.13 * i + 0.7);
+            origIm[i] = std::cos(0.21 * i + 0.3);
+            workRe[i] = origRe[i];
+            workIm[i] = origIm[i];
         }
 
-        SkRadix2FFT(work.get(), N, kForwardSkFFTDir);
-        SkRadix2FFT(work.get(), N, kInverseSkFFTDir);
+        SkRadix2FFT(workRe.get(), workIm.get(), N, kForwardSkFFTDir);
+        SkRadix2FFT(workRe.get(), workIm.get(), N, kInverseSkFFTDir);
 
         double maxErr = 0;
         for (int i = 0; i < N; ++i) {
-            maxErr = std::max(maxErr, std::abs(work[i].re - orig[i].re));
-            maxErr = std::max(maxErr, std::abs(work[i].im - orig[i].im));
+            maxErr = std::max(maxErr, std::abs(workRe[i] - origRe[i]));
+            maxErr = std::max(maxErr, std::abs(workIm[i] - origIm[i]));
         }
         std::fprintf(stderr,
             "[fft-roundtrip] N=%4d  max-abs-err=%.3e\n", N, maxErr);
