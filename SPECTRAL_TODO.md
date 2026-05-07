@@ -5,6 +5,12 @@ framework to Skia primitives that have a natural lattice-Laplacian /
 graph-eigendecomposition interpretation. The mask blur is the first
 primitive landed; this file lists what comes next, in rough priority order.
 
+**Checkbox convention:**
+- `[ ]` — not yet attempted
+- `[x]` — done; details in commit history or `SPECTRAL_PROGRESS.md`
+- `[-]` — considered and decided against, with reasoning recorded inline.
+        Distinguishes "looked at it, no" from "haven't gotten to it."
+
 Substrate already in place:
 
 - `src/core/SkPhase9BIP.h` — uint32 residue vectors, coprime-roll binding,
@@ -47,34 +53,39 @@ mask sizes. Concrete work, in payoff order:
 - [x] **SIMD radix-2 butterflies on the final stage.** Last stage has
       stride=1 in the twiddle table → `skvx::Vec<4, double>` works
       cleanly. *(Done.)*
-- [ ] **SIMD on earlier butterfly stages.** Needs a Stockham FFT layout
+- [-] **SIMD on earlier butterfly stages.** Needs a Stockham FFT layout
       that alternates between two buffers and reorders data each stage
       so twiddle access stays stride-1. Substantial rewrite; the gain
       is bounded — release-build numbers show the σ regime where DCT
       beats Gaussian doesn't shift much with further FFT speedup.
-- [ ] **Mixed-radix / Bluestein for non-pow-2 N — DEFERRED, analysis
-      below.** Bluestein converts a length-N DFT to three FFTs of length
-      M ≥ 2N − 1. For our blur dims (e.g., dst=88 padded to 128),
-      pad-to-pow-2 runs ONE length-128 FFT (≈896 ops); Bluestein would
-      run THREE length-256 FFTs (≈6144 ops) — 7× slower, plus 3× the
-      working memory. Pad-to-pow-2 is correct here. Mixed-radix radix-2/3
-      could help for sizes that factor as 2^a · 3^b (96, 144, 192) but
-      not for arbitrary blur-derived sizes. Skip unless we can constrain
+      *Decided against:* the algorithmic crossover (σ ≈ 384 on a 128² grid)
+      is set by complexity, not the constants Stockham would close.
+- [-] **Mixed-radix / Bluestein for non-pow-2 N.** Bluestein converts
+      a length-N DFT to three FFTs of length M ≥ 2N − 1. For our blur
+      dims (e.g., dst=88 padded to 128), pad-to-pow-2 runs ONE length-128
+      FFT (≈896 ops); Bluestein would run THREE length-256 FFTs
+      (≈6144 ops) — 7× slower, plus 3× the working memory. Pad-to-pow-2
+      is correct here. Mixed-radix radix-2/3 could help for sizes that
+      factor as 2^a · 3^b (96, 144, 192) but not for arbitrary
+      blur-derived sizes. *Decided against* unless we can constrain
       blur dst dimensions to "nice" factors.
 
 Acceptance: spectral DCT path matches separable Gaussian wall-clock at σ ≥ 8
 in release build at typical text-rendering mask sizes.
 
 ### 2. Cover the remaining mask formats
-`SkSpectralMaskBlurA8_DCT` is A8-only. Other formats currently fall through
-to the FPU-ref Gaussian.
-
-- [ ] **kBW (1-bit)** — expand to A8 on the way in (existing `AlphaIter`
-      pattern works) and re-quantize on output. Or: do the diffusion on
-      A8 and only write back to BW.
-- [ ] **kARGB32** — four parallel A8 blurs, one per channel. Trivial to
-      stack on top of the A8 path.
-- [ ] **kLCD16** — three channels (RGB565). Same approach as ARGB32.
+- [x] **All four mask formats — BW, A8, ARGB32, LCD16.** New
+      `SkSpectralMaskBlur` (no format suffix) dispatches by
+      `src.fFormat`: A8 direct, the others via `SkExtractAlphaToA8`
+      using the standard `SkMask::AlphaIter` conventions (BW: 1 bit
+      → 0/255, ARGB32: alpha byte, LCD16: averaged RGB565). Output is
+      always A8, matching `SkMaskBuilder::PrepareDestination`. The
+      same helper extends `SkBilateralMaskFilterImpl::filterMask` to
+      accept all formats. Tests: `SpectralMaskBlurARGB32Equals_A8AlphaChannel`
+      proves byte-equivalent output between A8 and ARGB32 paths;
+      `SpectralMaskBlurBW_ProducesValidOutput` and the
+      `SkBilateralMaskFilter_Accepts{ARGB32,BW}` tests cover format
+      acceptance.
 
 ### 3. Anisotropic σ (`sigmaW ≠ sigmaH`)
 The DCT path already handles per-axis σ via `SkApplyLatticeHeatKernel`.
@@ -176,16 +187,18 @@ framework's adaptive-Kuramoto language.
       Edge preservation is the new capability — Skia does not currently
       expose any mask filter that produces this output. *(Documented in
       SPECTRAL_PROGRESS.md §8.2.)*
-- [ ] **Phase-9 BIP variant** — DEFERRED to multi-channel. With α
-      mapped to a half-cycle phase, the cosine-resonance form is the
-      raised-cosine window — a kernel-shape variant of the Gaussian,
-      not a different operator. For A8 (single-dim state) it doesn't
-      move the residual the standard kernel already minimizes. The
-      BIP form's natural home is ARGB32 / multi-channel, where its
-      bind-and-compare gives a clean integer-ALU joint-similarity
-      metric. Implement it as the primary kernel when ARGB32 lands;
-      use multi-dim Gaussian as the reference. Reasoning recorded in
-      SPECTRAL_PROGRESS.md §8.3.
+- [-] **Phase-9 BIP variant for A8 specifically.** With α mapped to a
+      half-cycle phase, the cosine-resonance form is the raised-cosine
+      window — a kernel-shape variant of the Gaussian, not a different
+      operator. For A8 (single-dim state) it doesn't move the residual
+      the standard kernel already minimizes. *Decided against for A8.*
+      Reasoning in SPECTRAL_PROGRESS.md §8.3.
+- [ ] **Phase-9 BIP variant for ARGB32 / multi-channel.** This is the
+      BIP form's natural home — bind R/G/B/A atoms into one residue
+      vector, compute similarity via SkPhase9AcuteCount, get an
+      integer-ALU joint-similarity metric where the multi-dim Gaussian
+      would need a 4D table. Implement when the ARGB32 image-filter
+      bilateral lands.
 - [x] **Public API: `SkMaskFilter::MakeBilateral`.** `SkBilateralMaskFilterImpl`
       subclasses `SkMaskFilterBase`, wraps `SkSpectralBilateralBlurA8`,
       handles CTM-aware sigmaSpatial scaling and serialization. Three
@@ -193,8 +206,18 @@ framework's adaptive-Kuramoto language.
       pipeline, serialization round-trip) all green. Reachable from any
       `SkPaint::setMaskFilter(...)`. *(Commit `0xxxxxxx`; see
       SPECTRAL_PROGRESS.md §8.4.)*
-- [ ] **Color formats (ARGB32 / LCD16 / BW).** A8 only today. ARGB32 is
-      where the BIP variant earns its keep — see deferred item above.
+- [x] **Mask-filter color-format acceptance (ARGB32 / LCD16 / BW).**
+      Bilateral mask filter accepts all four `SkMask::Format`s via the
+      same `SkExtractAlphaToA8` helper used by spectral blur. Output
+      stays A8 (mask-filter convention). The "true 4-channel bilateral"
+      that exercises the BIP joint-similarity is a *separate*
+      capability — Tier 9.b below — exposed via an image filter rather
+      than a mask filter, since multi-channel input/output is the
+      image-filter idiom.
+- [ ] **(Tier 9.b) `SkBilateralImageFilter` — true color bilateral.**
+      Image filter that takes an RGBA image and returns RGBA. Uses
+      Phase-9 BIP joint-similarity across channels (the deferred BIP
+      variant from above). Multi-dim Gaussian as the parity reference.
 - [ ] **`SkBilateralImageFilter`** — image-filter equivalent for use
       via `SkImageFilters` and the GPU pipeline. Larger surface; defer
       until the mask-filter path proves out.

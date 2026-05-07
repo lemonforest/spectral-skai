@@ -973,11 +973,9 @@ SkIPoint SkMaskBlurFilter::blur(const SkMask& src, SkMaskBuilder* dst) const {
     }
 
 #if defined(SK_SPECTRAL_BLUR)
-    // Spectral path covers kA8 only; other formats fall through to the
-    // FPU-ref Gaussian (which doubles as the parity baseline).
-    if (src.fFormat == SkMask::kA8_Format) {
-        return SkSpectralMaskBlurA8(fSigmaW, fSigmaH, src, dst);
-    }
+    // Multi-format dispatch: A8 direct, BW / ARGB32 / LCD16 via alpha
+    // extraction. Output is always A8, matching the Gaussian convention.
+    return SkSpectralMaskBlur(fSigmaW, fSigmaH, src, dst);
 #endif
 
     // 1024 is a place holder guess until more analysis can be done.

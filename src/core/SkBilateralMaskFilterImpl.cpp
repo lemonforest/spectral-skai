@@ -22,6 +22,8 @@
 #include "include/core/SkScalar.h"
 #include "include/private/base/SkAssert.h"
 #include "include/private/base/SkFloatingPoint.h"
+#include "include/private/base/SkTemplates.h"
+#include "src/core/SkExtractAlpha.h"
 #include "src/core/SkMask.h"
 #include "src/core/SkReadBuffer.h"
 #include "src/core/SkSpectralBilateral.h"
@@ -53,16 +55,20 @@ bool SkBilateralMaskFilterImpl::filterMask(SkMaskBuilder* dst,
                                             const SkMask& src,
                                             const SkMatrix& matrix,
                                             SkIPoint* margin) const {
-    if (src.fFormat != SkMask::kA8_Format) {
-        return false;
-    }
     const SkScalar sigmaSpatial = this->computeXformedSigmaSpatial(matrix);
     if (!SkIsFinite(sigmaSpatial) || sigmaSpatial <= 0) {
         return false;
     }
+    // For non-A8 formats, extract alpha to a temporary A8 plane and run
+    // the bilateral on that. Mask filters always emit single-channel
+    // coverage (A8), so this matches the existing convention.
+    skia_private::AutoTMalloc<uint8_t> alphaBuf;
+    const SkMask srcA8 = (src.fFormat == SkMask::kA8_Format)
+                            ? src
+                            : SkExtractAlphaToA8(src, &alphaBuf);
     const SkIPoint m = SkSpectralBilateralBlurA8(sigmaSpatial,
                                                  fSigmaRange,
-                                                 src,
+                                                 srcA8,
                                                  dst);
     if (margin) {
         *margin = m;

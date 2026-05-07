@@ -43,6 +43,16 @@ SkIPoint SkSpectralMaskBlurA8(double sigmaW,
                               const SkMask& src,
                               SkMaskBuilder* dst);
 
+// Format-aware entry point: accepts any SkMask::Format. For non-A8
+// inputs (BW / ARGB32 / LCD16), the mask's alpha channel is extracted
+// to a temporary A8 plane (matching Skia's convention — coverage is
+// always single-channel) and then blurred via SkSpectralMaskBlurA8.
+// Output is always A8, matching SkMaskBuilder::PrepareDestination.
+SkIPoint SkSpectralMaskBlur(double sigmaW,
+                            double sigmaH,
+                            const SkMask& src,
+                            SkMaskBuilder* dst);
+
 // Forward Euler heat-equation path. Δt = 1/4 on the 5-point lattice
 // Laplacian; passes = ⌈2 σ²⌉. Dirichlet BC.
 SkIPoint SkSpectralMaskBlurA8_FwdEuler(double sigmaW,

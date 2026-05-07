@@ -7,8 +7,9 @@ Skia. Two branches off `main`:
   preserved unchanged. The labels matched the framework but the operators
   did not; reviewed in detail in the chat history.
 - **`spectral-faithful`** — this branch. Tier 1.1 closed; Tier 3.9
-  closed (mask filter public); Tier 2.6 closed (shader public).
-  Seventeen commits, summarized below.
+  mask-filter side closed (public + all formats); Tier 2.6 closed
+  (shader public); Tier 1.2 closed (all four mask formats).
+  Eighteen commits, summarized below.
 
 ## 1. What we did
 
@@ -28,7 +29,10 @@ Skia. Two branches off `main`:
 | 12| `5295947d` Tier 3.9 phase 2: validation + edge-preservation result   | Three DEF_TESTs; headline: bilateral preserves a step edge at gradient 255 while plain heat smears it to 26.                                                  |
 | 13| `233c89a3` Tier 3.9 phase 3: BIP variant deferred to multi-channel   | Decision recorded — Phase-9 BIP form is the right tool for ARGB32, not A8.                                                                                    |
 | 14| `029558f5` Tier 3.9 phase 4: public `SkMaskFilter::MakeBilateral`    | `SkBilateralMaskFilterImpl` subclasses `SkMaskFilterBase`; wrapper + serialization + 3 tests.                                                                  |
-| 15| (this commit)                                                        | **Tier 2.6 phase 1: spectral noise primitive.** `SkSpectralNoise.{h,cpp}` generates noise via random DCT coefficients with prescribed power spectrum P(λ).   |
+| 15| `cf1f5a8a` Tier 2.6 phase 1: spectral noise primitive                | `SkSpectralNoise.{h,cpp}` generates noise via random DCT coefficients with prescribed power spectrum P(λ).                                                    |
+| 16| `9beaa198` Tier 2.6 phase 2: noise validation + LCG seed-bit-0 fix   | Reproducibility, spectrum sanity, roughness ordering tests.                                                                                                    |
+| 17| `c5143eab` Tier 2.6 phase 3: `SkShaders::SpectralNoise` public       | Public shader factory + 3 integration tests; 3rd public Skia capability.                                                                                       |
+| 18| (this commit)                                                        | **Tier 1.2 + 3.9 mask format coverage.** `SkExtractAlphaToA8` helper + `SkSpectralMaskBlur` multi-format dispatcher; bilateral mask filter accepts all formats. |
 
 The substrate that emerged from this work (in `src/core/`):
 
@@ -754,3 +758,64 @@ reachable from any `SkPaint::setShader(...)`. Power-spectrum-controlled
 noise — direct frequency-shape control — is something Skia did not
 previously expose; `SkPerlinNoiseShader` produces noise but does not
 let the caller specify what frequencies are present.
+
+## 10. Tier 1.2 + Tier 3.9 mask format coverage
+
+The spectral blur and the bilateral mask filter were both A8-only
+through the prior commits. Skia masks come in four formats and the
+existing Gaussian path handles all of them (extract alpha → blur).
+This commit lifts the spectral path to the same coverage.
+
+### 10.1 Shared helper
+
+`src/core/SkExtractAlpha.h` — single function `SkExtractAlphaToA8`
+that converts a `SkMask` of any format into a contiguous A8 plane,
+using Skia's existing `SkMask::AlphaIter` conventions:
+
+  | format         | conversion                                  |
+  |---------------|---------------------------------------------|
+  | `kBW_Format`  | 1 bit per pixel; bit set → 0xFF, else 0x00 |
+  | `kA8_Format`  | direct copy                                |
+  | `kARGB32_Format` | extract the alpha byte (`SkGetPackedA32`) |
+  | `kLCD16_Format`  | RGB565 averaged to luminance              |
+
+This is the conversion the existing `SkMaskBlurFilter` already uses;
+factoring it into a header lets both spectral blur and the bilateral
+mask filter share one code path.
+
+### 10.2 Spectral blur
+
+`SkSpectralMaskBlur(sigmaW, sigmaH, src, dst)` — new dispatcher with
+no format suffix. A8 inputs route directly to `SkSpectralMaskBlurA8`;
+non-A8 inputs go through the alpha-extract helper first.
+`SkMaskBlurFilter::blur` now calls this dispatcher under
+`SK_SPECTRAL_BLUR`, replacing the previous "A8 only, fall through to
+Gaussian for everything else" branch.
+
+Test: `SpectralMaskBlurARGB32Equals_A8AlphaChannel` verifies that
+ARGB32 input with an arbitrary RGB payload (chosen non-zero so a
+bug averaging all four channels would surface) produces
+**byte-identical** output to running the spectral blur on the alpha
+plane directly. `SpectralMaskBlurBW_ProducesValidOutput` covers BW.
+
+### 10.3 Bilateral mask filter
+
+`SkBilateralMaskFilterImpl::filterMask` now accepts any
+`SkMask::Format`. Same alpha-extract helper. The previous early-out
+`if (src.fFormat != kA8_Format) return false;` is gone.
+
+Tests: `SkBilateralMaskFilter_AcceptsARGB32` proves byte-equivalence
+between A8 and ARGB32 paths through the *public* mask-filter API
+(`as_MFB(mf)->filterMask(...)`). `SkBilateralMaskFilter_AcceptsBW`
+covers BW.
+
+### 10.4 What's still A8-only — by design
+
+The mask-filter convention is single-channel coverage in, single-
+channel coverage out. So "ARGB32 mask filter" is alpha-extraction,
+not a 4-channel filter — which is exactly what the existing Gaussian
+mask filter does too. The capability that *does* care about all four
+channels jointly — true RGBA bilateral with cross-channel similarity —
+belongs in the image-filter pipeline (`SkBilateralImageFilter`,
+tracked as Tier 9.b in the TODO). That's where the deferred
+Phase-9 BIP variant from §8.3 will earn its keep.

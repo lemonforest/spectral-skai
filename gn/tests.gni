@@ -30,6 +30,7 @@ tests_sources = [
   "$_tests/SpectralBilateralTest.cpp",
   "$_tests/SpectralBlurParityTest.cpp",
   "$_tests/SpectralErrorModeTest.cpp",
+  "$_tests/SpectralFormatCoverageTest.cpp",
   "$_tests/SpectralNoiseTest.cpp",
   "$_tests/CPUBackendTest.cpp",
   "$_tests/CPUContextRecorderTest.cpp",

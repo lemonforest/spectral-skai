@@ -14,6 +14,7 @@
 #include "include/private/base/SkTemplates.h"
 #include "include/private/base/SkTo.h"
 #include "src/base/SkVx.h"
+#include "src/core/SkExtractAlpha.h"
 #include "src/core/SkLatticeDCT.h"
 #include "src/core/SkMask.h"
 #include "src/core/SkRadix2FFT.h"
@@ -254,4 +255,17 @@ SkIPoint SkSpectralMaskBlurA8(double sigmaW,
                               SkMaskBuilder* dst) {
     // Default: DCT (closed-form on the lattice Laplacian eigenbasis).
     return SkSpectralMaskBlurA8_DCT(sigmaW, sigmaH, src, dst);
+}
+
+SkIPoint SkSpectralMaskBlur(double sigmaW,
+                            double sigmaH,
+                            const SkMask& src,
+                            SkMaskBuilder* dst) {
+    if (src.fFormat == SkMask::kA8_Format) {
+        return SkSpectralMaskBlurA8(sigmaW, sigmaH, src, dst);
+    }
+    // Non-A8: extract alpha to a temporary A8 plane and blur that.
+    skia_private::AutoTMalloc<uint8_t> alphaBuf;
+    const SkMask alpha = SkExtractAlphaToA8(src, &alphaBuf);
+    return SkSpectralMaskBlurA8(sigmaW, sigmaH, alpha, dst);
 }
