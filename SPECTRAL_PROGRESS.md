@@ -7,7 +7,8 @@ Skia. Two branches off `main`:
   preserved unchanged. The labels matched the framework but the operators
   did not; reviewed in detail in the chat history.
 - **`spectral-faithful`** — this branch. Tier 1.1 closed; Tier 3.9
-  in progress. Eleven commits and counting, summarized below.
+  closed (mask filter public); Tier 2.6 in progress. Fifteen-plus
+  commits, summarized below.
 
 ## 1. What we did
 
@@ -26,7 +27,8 @@ Skia. Two branches off `main`:
 | 11| `2fe97431` Tier 3.9 phase 1: bilateral diffusion skeleton            | `SkSpectralBilateral.{h,cpp}` lands the Perona-Malik anisotropic-diffusion operator on A8 masks.                                                              |
 | 12| `5295947d` Tier 3.9 phase 2: validation + edge-preservation result   | Three DEF_TESTs; headline: bilateral preserves a step edge at gradient 255 while plain heat smears it to 26.                                                  |
 | 13| `233c89a3` Tier 3.9 phase 3: BIP variant deferred to multi-channel   | Decision recorded — Phase-9 BIP form is the right tool for ARGB32, not A8.                                                                                    |
-| 14| (this commit)                                                        | **Tier 3.9 phase 4: public `SkMaskFilter::MakeBilateral`.** `SkBilateralMaskFilterImpl` subclasses `SkMaskFilterBase`; wrapper + serialization + 3 tests.     |
+| 14| `029558f5` Tier 3.9 phase 4: public `SkMaskFilter::MakeBilateral`    | `SkBilateralMaskFilterImpl` subclasses `SkMaskFilterBase`; wrapper + serialization + 3 tests.                                                                  |
+| 15| (this commit)                                                        | **Tier 2.6 phase 1: spectral noise primitive.** `SkSpectralNoise.{h,cpp}` generates noise via random DCT coefficients with prescribed power spectrum P(λ).   |
 
 The substrate that emerged from this work (in `src/core/`):
 
@@ -43,6 +45,13 @@ The substrate that emerged from this work (in `src/core/`):
 - `SkSpectralBilateral.{h,cpp}` — Perona-Malik anisotropic diffusion
   with state-dependent edge weights `W_ij = exp(-(u_i - u_j)² / 2σ_range²)`.
   This is the framework's `W_ij(φ)` machinery applied at the pixel level.
+- `SkBilateralMaskFilterImpl.{h,cpp}` — public mask-filter wrapper
+  exposing `SkMaskFilter::MakeBilateral` to any caller.
+- `SkSpectralNoise.{h,cpp}` — spectral synthesis noise primitive.
+  Generates a noise mask by drawing random DCT coefficients with a
+  prescribed power spectrum P(λ) and inverse-DCT'ing into the spatial
+  domain. Profile menu: White (P=1), Pink (1/√λ), Brown (1/λ),
+  Blue (√λ).
 - `tests/LatticeDCTTest.cpp` — round-trip and FFT-vs-direct sanity.
 - `tests/SpectralBlurParityTest.cpp` — parity + bench.
 - `tests/SpectralErrorModeTest.cpp` — spectral residual diagnostic.
@@ -621,3 +630,63 @@ fully-wired Skia feature reachable from any `SkPaint`. There's still
 follow-on work on the TODO (multi-channel ARGB32 + BIP variant; image
 filter pipeline for GPU; GMs; perf hardening) but the basic capability
 — Skia's first edge-preserving mask filter — is now public.
+
+## 9. Tier 2.6 — spectral synthesis noise (in progress)
+
+`SkPerlinNoiseShader` produces noise *procedurally*: each pixel runs a
+gradient-interpolation function whose spectrum is whatever the algorithm
+happens to produce. The framework's eigenmode framing inverts that —
+specify the *spectrum* directly, draw random DCT coefficients with that
+spectrum, inverse-DCT into spatial noise. The caller has direct control
+over what frequencies are present and at what amplitude.
+
+### 9.1 Phase 1 — primitive (`SkSpectralNoise`)
+
+Landed in this commit. `SkSpectralNoiseGenerateA8(W, H, profile, seed,
+out)` draws random DCT coefficients with `E[|ĉ_{k,l}|²] = P(λ_{k,l})`
+for the chosen profile, runs `SkDCT3_2d` (the orthonormal inverse of
+the forward DCT-II that the blur path uses), and normalizes the result
+to A8 [0, 255]. Four profiles:
+
+| Profile  | P(λ)        | What it looks like                       |
+|---|---|---|
+| White    | 1           | Salt-and-pepper, equal energy per mode   |
+| Pink     | 1 / √λ      | Smoother, "natural" look — the canonical 1/f noise |
+| Brown    | 1 / λ       | Very smooth, blob-like (∫ of white)      |
+| Blue     | √λ          | High-frequency emphasis; useful for dithering |
+
+`λ_{k,l} = 2(2 − cos(πk/W) − cos(πl/H))` is the lattice Laplacian
+eigenvalue we already use everywhere else; in the small-`(k, l)` limit
+it equals `(πk/W)² + (πl/H)²`, so 1/√λ matches Fourier 1/f exactly.
+
+The DC mode (k = l = 0, λ = 0) is set to 0 explicitly for all profiles
+— the noise has zero mean before the [0, 255] normalize, leaving it
+centered around middle gray afterward.
+
+RNG is a Numerical Recipes LCG plus Box-Muller for Gaussian draws.
+Visualization-grade, deterministic per `(W, H, profile, seed)` —
+reproducibility is part of the contract and verified by phase 2's
+tests.
+
+### 9.2 Phase 2 — validation tests *(next commit)*
+
+Three DEF_TESTs to land:
+
+1. **Reproducibility** — same `(W, H, profile, seed)` produces
+   byte-identical output across runs. (Caught by hashing the buffer.)
+2. **Spectrum sanity** — generate noise, run forward DCT on it, bin
+   the result by `λ` and verify the per-band energy roughly tracks the
+   prescribed P(λ). (This is the inverse operation: we put energy in
+   per the profile, and we read it back out per the profile.)
+3. **Visible-roughness ordering** — mean absolute neighbour-difference
+   should rank `blue > white > pink > brown`. The eyeball-equivalent.
+
+### 9.3 Phase 3 — public shader wrapper *(after phase 2)*
+
+`SkSpectralNoiseShader::Make(int tileW, int tileH,
+SkSpectralNoiseProfile, uint32_t seed, SkTileMode = kRepeat)` will
+wrap a generated tile as an `SkImage` and return its tiled shader.
+That makes the spectral synthesis reachable from
+`SkPaint::setShader(...)`, parallel to how `SkPerlinNoiseShader::MakeFractalNoise(...)`
+works today. CPU-only initially; the GPU pipeline naturally consumes
+the same `SkImage`.

@@ -447,6 +447,8 @@ skia_core_sources = [
   "$_src/core/SkSpectralBilateral.h",
   "$_src/core/SkSpectralBlur.cpp",
   "$_src/core/SkSpectralBlur.h",
+  "$_src/core/SkSpectralNoise.cpp",
+  "$_src/core/SkSpectralNoise.h",
   "$_src/core/SkMaskCache.cpp",
   "$_src/core/SkMaskCache.h",
   "$_src/core/SkMaskFilter.cpp",
