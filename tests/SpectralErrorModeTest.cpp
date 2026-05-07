@@ -27,6 +27,7 @@
 #include "src/core/SkLatticeDCT.h"
 #include "src/core/SkMask.h"
 #include "src/core/SkSpectralBlur.h"
+#include "tests/SkSpectralParity.h"
 #include "tests/Test.h"
 
 #include <cmath>
@@ -37,13 +38,7 @@
 namespace {
 
 void make_disk(uint8_t* m, int w, int h) {
-    const double cx = (w - 1) * 0.5, cy = (h - 1) * 0.5;
-    const double r  = std::min(w, h) * 0.4;
-    for (int y = 0; y < h; ++y)
-    for (int x = 0; x < w; ++x) {
-        const double d = std::hypot(x - cx, y - cy);
-        m[y * w + x] = (d < r) ? 255 : 0;
-    }
+    SkSpectralParity::MakeCenteredDiskA8(m, w, h);
 }
 
 // Direct Gaussian (matches SpectralBlurParityTest's reference).

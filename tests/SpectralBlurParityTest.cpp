@@ -24,6 +24,7 @@
 #include "src/core/SkMask.h"
 #include "src/core/SkMaskBlurFilter.h"
 #include "src/core/SkSpectralBlur.h"
+#include "tests/SkSpectralParity.h"
 #include "tests/Test.h"
 
 #include <chrono>
@@ -95,36 +96,23 @@ void gaussian_reference(const uint8_t* src, int srcW, int srcH,
     }
 }
 
+// Thunks adapting SkSpectralParity helpers to the
+// `void (*)(uint8_t*, int, int)` signature run_one expects.
 void make_filled_rect(uint8_t* m, int w, int h) {
-    for (int i = 0; i < w * h; ++i) m[i] = 255;
+    SkSpectralParity::MakeFilledRectA8(m, w, h);
 }
 
 void make_centered_disk(uint8_t* m, int w, int h) {
-    const double cx = (w - 1) * 0.5, cy = (h - 1) * 0.5;
-    const double r  = std::min(w, h) * 0.4;
-    for (int y = 0; y < h; ++y)
-    for (int x = 0; x < w; ++x) {
-        const double d = std::hypot(x - cx, y - cy);
-        m[y * w + x] = (d < r) ? 255 : 0;
-    }
+    SkSpectralParity::MakeCenteredDiskA8(m, w, h);
 }
 
-struct Stats {
-    int    maxAbs = 0;
-    double sumAbs = 0;
-    int    count  = 0;
-    double meanAbs() const { return count > 0 ? sumAbs / count : 0.0; }
-};
+using Stats = SkSpectralParity::ParityStats;
 
+// Adapt SkSpectralParity::CompareA8 to the (a, b, n) signature used by
+// run_one. n = w*h here; we recover one factor as h=1 since the spectral
+// parity test treats the full buffer as a flat sample.
 Stats compare(const uint8_t* a, const uint8_t* b, int n) {
-    Stats s;
-    s.count = n;
-    for (int i = 0; i < n; ++i) {
-        const int d = std::abs(static_cast<int>(a[i]) - static_cast<int>(b[i]));
-        s.maxAbs = std::max(s.maxAbs, d);
-        s.sumAbs += d;
-    }
-    return s;
+    return SkSpectralParity::CompareA8(a, b, n, 1);
 }
 
 // Run one parity case for both spectral implementations against the

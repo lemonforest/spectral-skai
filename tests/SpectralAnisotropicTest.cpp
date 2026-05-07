@@ -23,6 +23,7 @@
 #include "include/private/base/SkTemplates.h"
 #include "src/core/SkMask.h"
 #include "src/core/SkSpectralBlur.h"
+#include "tests/SkSpectralParity.h"
 #include "tests/Test.h"
 
 #include <cmath>
@@ -32,18 +33,13 @@
 
 namespace {
 
-// Finite filled square at the centre of the canvas. Using a finite
-// shape (rather than a vertical line) ensures both horizontal and
-// vertical blur extents are well-defined — a line's vertical "extent"
-// is the line's own height regardless of σ_y, which would mask any
-// anisotropy.
+// Thin shim — finite filled square pattern at the canvas centre.
+// Uses SkSpectralParity::MakeCenteredSquareA8 with `fill = 255` default.
+// (A finite shape rather than a vertical line ensures both horizontal
+// and vertical blur extents are well-defined — a line's vertical
+// "extent" is its own height regardless of σ_y, masking anisotropy.)
 void make_centered_square(uint8_t* m, int w, int h, int side) {
-    std::memset(m, 0, SkToSizeT(w) * SkToSizeT(h));
-    const int x0 = (w - side) / 2;
-    const int y0 = (h - side) / 2;
-    for (int y = y0; y < y0 + side; ++y)
-        for (int x = x0; x < x0 + side; ++x)
-            m[y * w + x] = 255;
+    SkSpectralParity::MakeCenteredSquareA8(m, w, h, side);
 }
 
 // Width-at-half-max along a row (or column).
