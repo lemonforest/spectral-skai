@@ -23,12 +23,18 @@ Substrate already in place:
 The current radix-2 FFT is correct but its constants dominate at typical
 mask sizes. Concrete work, in payoff order:
 
-- [ ] **Precompute twiddle tables** keyed on `N`. Hoist `cos`/`sin` out of
-      the butterfly inner loop. Cache per-thread or in a global LRU.
-- [ ] **Length-N real FFT** for real input (Bergland's trick or pack-and-split).
-      Replaces the length-2N complex FFT used today. ~2× win.
+- [x] **Precompute twiddle tables** keyed on `N`. Hoist `cos`/`sin` out of
+      the butterfly inner loop. *(Done: SkRadix2FFTComputeTwiddles +
+      SkRadix2FFTWithTwiddles, hoisted into transform_2d once per blur.)*
+- [x] **Length-N FFT for real input** via Makhoul (permute + length-N
+      complex FFT, halves prior length-2N cost). *(Done.)*
+      A further ~2× available by exploiting that `z` is real with a true
+      real-input FFT (Bergland / pack-and-split) — not yet implemented.
 - [ ] **Caller-supplied scratch buffer** API (no `AutoTMalloc` per 1D
-      transform). Per-blur scratch budget ≈ `2 · padW · padH · sizeof(double)`.
+      transform; the per-blur AutoTMalloc inside `transform_2d` is still
+      here). Per-blur scratch budget ≈ `2 · padW · padH · sizeof(double)`
+      plus `padW + padH` SkComplex for tables and one max(padW, padH)
+      SkComplex for the FFT working array.
 - [ ] **Skip the column transpose**: do the column pass directly in column-
       major order (or transpose-once-cache-friendly).
 - [ ] **SIMD butterflies** via SkVx (AVX2/NEON). Twiddles in float32 with
@@ -188,6 +194,8 @@ gold-master images for that primitive will diff. Plan:
 
 Status of pieces above:
 - Mask blur: **landed** (FwdEuler + DCT-direct + DCT-FFT paths all in)
-- Radix-2 FFT: **landed**, perf optimization deferred (Tier 1.1)
+- Radix-2 FFT: **landed** with twiddle cache and Makhoul DCT
+  (~2.7× over the original FFT path; DCT now beats FwdEuler at all σ).
+  Real-input FFT, caller scratch, SIMD, mixed-radix still TODO.
 - Power-of-Ten posture: **OK** for the spectral TUs; ratchet (12) deferred
 - Other primitives: all **TODO**
