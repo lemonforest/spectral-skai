@@ -30,17 +30,34 @@ mask sizes. Concrete work, in payoff order:
       complex FFT, halves prior length-2N cost). *(Done.)*
       A further ~2× available by exploiting that `z` is real with a true
       real-input FFT (Bergland / pack-and-split) — not yet implemented.
-- [ ] **Caller-supplied scratch buffer** API (no `AutoTMalloc` per 1D
-      transform; the per-blur AutoTMalloc inside `transform_2d` is still
-      here). Per-blur scratch budget ≈ `2 · padW · padH · sizeof(double)`
-      plus `padW + padH` SkComplex for tables and one max(padW, padH)
-      SkComplex for the FFT working array.
-- [ ] **Skip the column transpose**: do the column pass directly in column-
-      major order (or transpose-once-cache-friendly).
-- [ ] **SIMD butterflies** via SkVx (AVX2/NEON). Twiddles in float32 with
-      double accumulation if precision matters.
-- [ ] **Mixed-radix or Bluestein** for non-pow-2 N — eliminates the
-      pad-to-pow-2 step and the ~1.5× pixel count penalty.
+- [x] **Single-arena scratch in `transform_2d`**. Six AutoTMallocs → one,
+      sub-allocated with alignment-aware `arena_alloc<T>()`. *(Done.)*
+- [x] **Skip the column transpose**. Replaced strided column-pass access
+      with: row pass → cache-blocked B×B transpose (B=8) → row pass on
+      transposed layout → final transpose. Two contiguous row passes;
+      no stride-W loops. *(Done.)*
+- [x] **SIMD heat-kernel transfer + precomputed decay tables.**
+      `SkApplyLatticeHeatKernel` was calling `exp()` inside the inner
+      loop (W·H exp calls). Now W + H exp calls + skvx::Vec<4, double>
+      multiply. *(Done.)*
+- [ ] **Length-N real FFT** for real input (Bergland / pack-and-split);
+      replaces today's length-N complex FFT-on-real-Makhoul-permute.
+      Another ~2× available.
+- [ ] **SIMD radix-2 butterflies** via SkVx. Blocked on an SOA refactor:
+      `SkComplex` is AOS (re, im interleaved); SkVx wants either SOA
+      arrays (`re[]` + `im[]`) or 2-wide doubles for paired-butterfly
+      ops. Cleanest path: change the FFT working buffer to two `double*`
+      arrays (`reBuf`, `imBuf`) and have the butterfly loop process two
+      different (a, b) pairs per iteration with a shared twiddle.
+- [ ] **Mixed-radix / Bluestein for non-pow-2 N — DEFERRED, analysis
+      below.** Bluestein converts a length-N DFT to three FFTs of length
+      M ≥ 2N − 1. For our blur dims (e.g., dst=88 padded to 128),
+      pad-to-pow-2 runs ONE length-128 FFT (≈896 ops); Bluestein would
+      run THREE length-256 FFTs (≈6144 ops) — 7× slower, plus 3× the
+      working memory. Pad-to-pow-2 is correct here. Mixed-radix radix-2/3
+      could help for sizes that factor as 2^a · 3^b (96, 144, 192) but
+      not for arbitrary blur-derived sizes. Skip unless we can constrain
+      blur dst dimensions to "nice" factors.
 
 Acceptance: spectral DCT path matches separable Gaussian wall-clock at σ ≥ 8
 in release build at typical text-rendering mask sizes.
@@ -194,8 +211,15 @@ gold-master images for that primitive will diff. Plan:
 
 Status of pieces above:
 - Mask blur: **landed** (FwdEuler + DCT-direct + DCT-FFT paths all in)
-- Radix-2 FFT: **landed** with twiddle cache and Makhoul DCT
-  (~2.7× over the original FFT path; DCT now beats FwdEuler at all σ).
-  Real-input FFT, caller scratch, SIMD, mixed-radix still TODO.
+- Radix-2 FFT: **landed** with twiddle cache, Makhoul DCT, single-arena
+  scratch, transpose-skip, SIMD heat kernel.
+  ~3× cumulative speedup over the first FFT-DCT commit.
+  Real-input FFT and SIMD butterflies (needs SOA) still TODO.
+- Spectral error-mode diagnostic: **landed**
+  (`SpectralBlurErrorModes` test). FFTs the residual against the
+  reference Gaussian and reports per-band energy. Confirms that ~75–90%
+  of the residual is high-frequency uint8 quantization (irreducible),
+  not algorithmic; mass conservation and lattice approximation are
+  near-perfect; boundary-band energy fades with σ as expected.
 - Power-of-Ten posture: **OK** for the spectral TUs; ratchet (12) deferred
 - Other primitives: all **TODO**

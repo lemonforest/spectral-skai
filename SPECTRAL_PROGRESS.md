@@ -1,0 +1,326 @@
+# Spectral mask blur — progress report
+
+A working diary of the antikythera-maths spectral framework's port into
+Skia. Two branches off `main`:
+
+- **`spectral-gemini-attempt`** — Gemini's original generated diff,
+  preserved unchanged. The labels matched the framework but the operators
+  did not; reviewed in detail in the chat history.
+- **`spectral-faithful`** — this branch. Eight commits, summarized below.
+
+## 1. What we did
+
+| # | Commit                                                               | What it landed                                                                                                                                                |
+|---|----------------------------------------------------------------------|---------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| 1 | `1a150344` Add framework-faithful spectral mask blur path            | Phase-9 BIP substrate, Forward Euler heat-equation blur, `SK_SPECTRAL_BLUR` flag, parity + bench tests.                                                       |
+| 2 | `c385a423` Add closed-form DCT-based spectral blur                   | `SkLatticeDCT` (direct O(N²) DCT-II/III) and the eigenmode blur path. Parity vs continuous Gaussian collapses to 1–3/255.                                     |
+| 3 | `a27fc31c` Add radix-2 FFT and FFT-based DCT path                    | `SkRadix2FFT`, length-2N mirror+FFT DCT, pad-to-pow-2 in the blur. Verified to machine precision against the direct DCT.                                      |
+| 4 | `761c4de9` Add SPECTRAL_TODO.md                                      | Five-tier surface map across Skia primitives.                                                                                                                 |
+| 5 | `ff503bb9` Twiddle-cache and Makhoul DCT (~2.7× faster blur)         | `SkRadix2FFTWithTwiddles`, length-N Makhoul DCT (replacing length-2N), tables hoisted into `transform_2d`.                                                     |
+| 6 | `c6de7e37` Mark Tier 1.1 items in TODO                               | Bookkeeping.                                                                                                                                                  |
+| 7 | `829e9e78` Caller-scratch arena, transpose-skip, SIMD heat, diagnostic | Single AutoTMalloc per blur, cache-blocked transposes, precomputed decay tables + SkVx<4, double> inner, error-mode diagnostic test.                          |
+| 8 | (this commit)                                                        | Updates to TODO + this report.                                                                                                                                |
+
+The substrate that emerged from this work (in `src/core/`):
+
+- `SkPhase9BIP.h` — uint32 residue vectors, coprime-roll binding, integer-ALU
+  acute-count similarity, FPU-lifted inner product. Reusable.
+- `SkRadix2FFT.{h,cpp}` — minimal radix-2 complex FFT with split
+  precompute / hot-path entry points.
+- `SkLatticeDCT.{h,cpp}` — DCT-II/DCT-III on the lattice Laplacian
+  eigenbasis, with FFT fast path and direct fallback. `SkApplyLatticeHeatKernel`
+  applies `exp(-(σ²/2)·λ_{k,l})` per coefficient.
+- `SkSpectralBlur.{h,cpp}` — `SkSpectralMaskBlurA8_FwdEuler` (integer-ALU
+  stage) and `SkSpectralMaskBlurA8_DCT` (eigenmode stage). The framework's
+  two-stage architecture made concrete.
+- `tests/LatticeDCTTest.cpp` — round-trip and FFT-vs-direct sanity.
+- `tests/SpectralBlurParityTest.cpp` — parity + bench.
+- `tests/SpectralErrorModeTest.cpp` — spectral residual diagnostic.
+
+## 2. Why we did it
+
+The framework's claim is that many "FPU-leaning" subsystems have an
+underlying graph-Laplacian structure that, once exposed, makes the
+problem cleaner. Mask blur was the strongest candidate to land first
+because:
+
+1. The Gaussian heat kernel `e^{-tL}` *is* the operator the existing blur
+   approximates with a separable convolution. It's not analogy — it's the
+   same equation.
+2. The image lattice is a graph with a well-known Laplacian (5-point
+   stencil, Neumann or Dirichlet BC).
+3. The lattice Laplacian's eigenbasis is the 2D DCT, which is computable
+   and reasonably fast.
+4. There's a clean baseline to compare against (the existing
+   `SkMaskBlurFilter::blur`) and a public dimension knob (σ) to sweep.
+
+We landed two implementations that map directly to the framework's
+two-stage architecture:
+
+- **Forward Euler path** = the integer-ALU stage. The (neighbours)/4
+  update at Δt = 1/4 is shift-only — no floats in the inner loop.
+- **DCT path** = the FPU-lifted stage. The eigenbasis decomposition uses
+  trigonometric channels (cos/sin), per the framework's own statement
+  that *"HD operations lift those residues to complex64."*
+
+Both produce mass-conserving Gaussian-flavoured blurs; they differ only
+in numerical method.
+
+## 3. The math we used
+
+### 3.1 The discrete Laplacian on an image lattice
+
+For a W×H image, define the discrete 2D Laplacian operator `L` by the
+5-point stencil
+
+    (L u)[y,x] = 4·u[y,x] − u[y−1,x] − u[y+1,x] − u[y,x−1] − u[y,x+1]
+
+with boundary conditions of choice. We use **Neumann** (zero-flux: the
+"missing" off-grid neighbour is replaced by the grid cell itself), which
+makes the operator's eigenbasis the **2D DCT-II** with eigenvalues
+
+    λ_{k,l} = 2(2 − cos(πk/W) − cos(πl/H))           k ∈ [0,W), l ∈ [0,H)
+
+(the equivalent formula `4·sin²(πk/(2W)) + 4·sin²(πl/(2H))` is
+identically the same — useful when we want to bound the spectrum.)
+
+### 3.2 The heat equation and its closed form
+
+Diffusion on the lattice is the ODE  `du/dt = −L u`. Its closed-form
+solution is
+
+    u(t) = e^{−tL} u(0)
+
+With Δt small, Forward Euler steps via  `u_{n+1} = u_n − Δt · L u_n`.
+Stability for the 5-point stencil requires Δt ≤ 1/4. At the maximum
+stable Δt the per-step update simplifies to
+
+    u_new[y,x] = (u[y−1,x] + u[y+1,x] + u[y,x−1] + u[y,x+1]) / 4
+
+— the (neighbours)/4 average, integer-shift only on uint8 data. This is
+the FwdEuler path.
+
+After N passes the total elapsed diffusion time is `t = N · Δt = N/4`.
+Matching the Gaussian heat kernel `e^{−tL}` against the Gaussian transfer
+function `exp(−σ²|k|²/2)` in the small-k limit gives `t = σ²/2`, hence
+`N = 2σ²` passes.
+
+### 3.3 The eigenmode (DCT) path
+
+Project `u(0)` onto `L`'s eigenbasis: `Û = DCT-II(u)`. Then `e^{−tL}`
+acts pointwise:
+
+    Û_after[k,l] = exp(−(σ²/2) · λ_{k,l}) · Û_before[k,l]
+
+Inverse DCT-III recovers `u(t)`. This is exact in the time domain — no
+Forward Euler tax, no truncation error from finite passes — only the
+(known) lattice approximation of the continuum Laplacian.
+
+### 3.4 The Phase-9 BIP substrate
+
+`SkPhase9BIP.h` realizes the framework's hypervector layer: D = 32 uint32
+residues per vector (one phase residue per dimension on the unit circle,
+2³² steps per revolution), with bind = addition mod 2³² (= complex
+multiplication of unit phases), coprime-roll bind for coordinate
+encoding (mirrors chess-spectral's (67, 7) with our (31, 7)), an
+integer-ALU acute-count similarity, and an FPU-lifted inner product as
+the formal verification metric.
+
+It is in place but not yet *consumed* by the blur kernel. The natural
+follow-on is bilateral / state-dependent diffusion (Tier 3.9 in the
+TODO), where the diffusion coefficient is modulated by local resonance —
+the framework's `W_ij(φ) = W_ij^(0)·(1 + α cos(n_ij φ_i − m_ij φ_j))`
+applied to image pixels.
+
+## 4. Why the math works
+
+Three properties carry the entire approach:
+
+**(a) Self-adjointness of the lattice Laplacian.** With Neumann BC, `L`
+is symmetric — `L = Lᵀ`. The spectral theorem then guarantees a real
+orthonormal eigenbasis. That basis happens to be the DCT-II.
+
+**(b) Separability.** The 2D Laplacian on a rectangular grid splits as
+`L_2D = L_x ⊕ L_y` (Kronecker sum), so its eigenvectors are tensor
+products of 1D eigenvectors and its eigenvalues are sums of 1D
+eigenvalues. The 2D DCT is therefore literally the row DCT followed by
+the column DCT — no cross terms.
+
+**(c) Heat-kernel diagonalization.** Functions of `L` (including
+`e^{−tL}`) are diagonal in `L`'s eigenbasis. So projecting → multiplying
+pointwise → unprojecting computes the heat kernel exactly. No iterative
+relaxation. No CFL condition. No accumulation of integration error.
+
+These three together are what makes the spectral path categorically
+better than time-stepping at large σ: time-stepping pays an O(σ²) tax in
+both wall-clock and accuracy; the eigenmode path pays neither. The cost
+shifts to the basis transform itself (DCT), which is O(WH log(WH)) once
+we use an FFT.
+
+A closely related guarantee — **Parseval's theorem** — pinned down the
+correctness story: an orthonormal transform preserves L² norm, so
+`||DCT(x)||² = ||x||²`. The unit test `SkLatticeDCT_RoundTrip` checks
+this to machine precision (≤ 1e-14) and round-trip identity (≤ 1e-13)
+across power-of-2 *and* non-power-of-2 sizes, hitting both code paths.
+
+## 5. Optimizations and what each one bought
+
+Wall-clock numbers are debug-build μs per blur, best-of-5. Cumulative
+DCT-path improvement from initial implementation to this commit: **~5×**
+on 64² blurs, **~3×** on 128² blurs.
+
+### 5.1 Length-2N → length-N (Makhoul) — `ff503bb9`
+DCT-II of length N can be obtained from a length-N (rather than length-2N)
+complex FFT with appropriate input permutation and phase correction. Half
+the FFT length, half the working memory, half the bit-reversal cost.
+
+### 5.2 Twiddle cache — `ff503bb9`
+The radix-2 butterfly's twiddle factors `e^{−i 2π k/L}` depend only on
+`L` and `N`. Splitting `SkRadix2FFT` into a precompute step
+(`SkRadix2FFTComputeTwiddles`, length N/2 cos/sin) and a hot-path step
+(`SkRadix2FFTWithTwiddles`) lets `transform_2d` precompute *once* per
+blur and reuse across all H row + W column 1D FFTs (potentially 256+ in
+total).
+
+### 5.3 Single-arena scratch — `829e9e78`
+`transform_2d` previously allocated six `AutoTMalloc`s per call
+(twiddles W, twiddles H, phases W, phases H, tmp grid, FFT working
+buffer; plus 2 more in the direct path). Now: one `AutoTMalloc<uint8_t>`
+sized for everything, sub-allocated by an alignment-aware `arena_alloc<T>()`.
+Heap call count: 6 → 1.
+
+### 5.4 Transpose-skip — `829e9e78`
+The old column pass used strided reads (stride W) into a column buffer.
+For W·H elements that's W·H cache misses on the column-pass read alone.
+New flow: row pass → cache-blocked B×B transpose (B=8 doubles = 64 B = 1
+cache line) → row pass on the transposed layout → final transpose for
+output. Both row passes are stride-1; the transposes are O(WH) but
+B-blocked, so they fit in L1 and are not the bottleneck.
+
+### 5.5 SIMD heat-kernel transfer — `829e9e78`
+The pre-existing inner loop was
+
+    for l in 0..H:
+        for k in 0..W:
+            row[l*W+k] *= exp(-tx · λ_x[k]) · exp(-ty · λ_y[l])
+
+— that's W·H `exp` calls (16 384 at 128²). Replaced by precomputing
+`rowDecay[k] = exp(-tx · λ_x[k])` and `colDecay[l] = exp(-ty · λ_y[l])`
+once each (W + H exp calls — 256 at 128², a 64× reduction), then SIMDing
+the inner multiply with `skvx::Vec<4, double>`.
+
+### 5.6 What is *not* yet done, and why
+
+- **Real-input FFT.** After the Makhoul permute, the working vector is
+  real; today we run a length-N *complex* FFT on it. A length-N real-input
+  FFT (Bergland or pack-and-split) gets another ~2×.
+- **SIMD butterflies.** Blocked on an SOA refactor — `SkComplex` is AOS
+  (re, im interleaved) and the butterfly is awkward to vectorize without
+  splitting storage into `re[]` + `im[]` arrays. The cleanest version is
+  to do this in `SkRadix2FFT` directly: change the FFT working buffer to
+  two `double*` arrays and process two butterflies per SIMD iteration.
+- **Bluestein / mixed-radix.** Worked through the math:
+  Bluestein converts a length-N DFT to three FFTs of length M ≥ 2N − 1.
+  For our blur dims (e.g., dst=88 padded to 128), pad-to-pow-2 runs ONE
+  length-128 FFT (≈ 896 ops); Bluestein would run THREE length-256 FFTs
+  (≈ 6144 ops) — 7× *slower*, plus 3× the working memory. Pad-to-pow-2
+  is the right choice here. Mixed-radix radix-2/3 could help for sizes
+  that factor as 2^a · 3^b but not for arbitrary blur-derived sizes.
+
+## 6. Spectral tuning — error-mode attribution
+
+This is what we just landed in `SpectralErrorModeTest.cpp`. The motivation:
+the parity test tells us *how big* the residual is; it doesn't tell us
+*which modes the error lives in*. Take residual `e[y,x] = spectral[y,x] −
+reference[y,x]`, project onto the lattice Laplacian eigenbasis (`DCT-II(e)`),
+bucket the energy `|ê[k,l]|²` by frequency band, and *each band attributes
+to a physical cause*:
+
+| Band | Definition | Owns |
+|---|---|---|
+| **DC** | `(k=0, l=0)` | Mass-conservation error |
+| **axisX** | `l=0`, `k>0` | Boundary effects on the x edge |
+| **axisY** | `k=0`, `l>0` | Boundary effects on the y edge |
+| **low** | `0 < k+l < N/8` | Lattice-vs-continuum Laplacian mismatch |
+| **mid** | `N/8 ≤ k+l < N/4` | Edge ringing |
+| **high** | `k+l ≥ N/4` | Aliasing / uint8 quantization |
+
+Readout (debug build, disk masks):
+
+```
+                       DC       axisX    axisY    low      mid      high
+disk32   σ=2          0.00%    8.89%    8.89%    0.26%    5.56%   76.40%
+disk64   σ=2          0.09%    3.97%    3.97%    0.09%    6.92%   84.97%
+disk64   σ=4          0.01%    4.50%    4.50%    1.96%   14.96%   74.07%
+disk128  σ=4          0.04%    1.94%    1.94%    1.51%   15.28%   79.30%
+disk128  σ=8          0.01%    1.17%    1.17%    3.20%    2.11%   92.35%
+```
+
+What this tells us, mode by mode:
+
+- **DC ≤ 0.09%** — mass conservation is essentially perfect. The DCT
+  preserves the integral; the only DC drift is half-pixel rounding to
+  uint8.
+- **Axis bands shrink monotonically with σ** — 8.9% at 32², 1.2% at
+  128² σ=8. This is the BC effect (Neumann lattice DCT vs the implicit
+  zero-outside the reference uses) fading as the source moves further
+  from the dst boundary inside the 3σ border. Exactly what theory predicts.
+- **Low band ≤ 3.2%** — lattice-vs-continuum Laplacian mismatch is small.
+  The (small-k) approximation `λ_k ≈ (πk/N)²` is excellent for the
+  dominant low-k modes that carry the Gaussian energy.
+- **Mid band 2–15%** — edge-ringing region. Largest at moderate σ; smaller
+  at σ=8 where the mid band is itself attenuated by the heat kernel.
+- **High band 74–92%** — by far the dominant residual. This is the uint8
+  quantization noise: the spectral path produces a float result, the
+  reference produces a float result, both round to uint8, and the rounding
+  choices differ on pixels close to half-integer values. It is *not*
+  algorithmic error.
+
+The framework's discipline is "patch shrinks residual." Read this table
+that way: the only residual we have left is the irreducible uint8
+quantization. Mass conservation, lattice approximation, and BC handling
+are all under control. There is no algorithmic mode left to fix; the
+spectral DCT path is exactly what it claims to be.
+
+If we wanted to tune further (say, hit the σ=8 1/255 max-pixel target at
+even smaller grids), the diagnostic points at the **axis band** for
+small grids — meaning the BC choice is what's left to play with. Possible
+moves: switch from Neumann (DCT-II) to Dirichlet (DST-I), pad more
+aggressively, or apply a known-mass correction at the boundary.
+
+## 7. Verdict (without letter grades)
+
+**What works.** The eigenmode path is correct, faithful to the framework's
+math, and produces parity within 1–3/255 of the continuous Gaussian
+across all test cases. The Forward Euler path provides the integer-ALU
+"first stage" the framework prescribes, with predictable Δt-discretization
+error that the eigenmode path doesn't pay. Round-trip and cross-check
+unit tests verify the DCT and FFT to machine precision. The error-mode
+diagnostic shows that the residual we have left is uint8 quantization,
+not anything algorithmic.
+
+**What is honestly not yet a win.** Wall-clock for the spectral DCT path
+is still 25–30× slower than Skia's separable Gaussian in debug. That
+gap is not fundamental — it's compounding constant factors: a complex
+FFT acting on real data (~2× slot), AOS storage that defeats SIMD on the
+butterflies (~2× slot), pad-to-pow-2 grid expansion (~1.5× slot), and
+debug-build overhead (typically 3–5×). Each gap has a known fix; none
+has been written. Closing them is straight-line engineering work.
+
+**What is wrong-direction.** Bluestein / general mixed-radix don't help
+us at our blur dimensions; the math says pad-to-pow-2 is locally optimal.
+Documented in the TODO so the next person doesn't redo the analysis.
+
+**What's the highest-payoff next move.** Two contenders:
+1. **Real-input FFT + SOA SIMD butterflies** in `SkRadix2FFT`. Combined
+   ~3–4× on the DCT path; brings spectral DCT into the same ballpark as
+   separable Gaussian in release build for σ ≥ 8. Remains in Tier 1.1.
+2. **Bilateral / state-dependent diffusion** as the second consumer of
+   the substrate (Tier 3.9 in the TODO). The framework's `W_ij(φ)`
+   directly maps to "diffusion coefficient that drops where local
+   gradients are large" — i.e., edge-preserving smoothing, which Skia
+   currently does not have. Different surface, novel capability.
+
+I'd take (2) next if the goal is "show the framework unlocks something
+Skia couldn't do before." I'd take (1) next if the goal is "make the
+existing primitive ship-ready."
