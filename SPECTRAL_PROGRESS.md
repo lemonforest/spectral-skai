@@ -6,7 +6,8 @@ Skia. Two branches off `main`:
 - **`spectral-gemini-attempt`** — Gemini's original generated diff,
   preserved unchanged. The labels matched the framework but the operators
   did not; reviewed in detail in the chat history.
-- **`spectral-faithful`** — this branch. Ten commits, summarized below.
+- **`spectral-faithful`** — this branch. Tier 1.1 closed; Tier 3.9
+  in progress. Eleven commits and counting, summarized below.
 
 ## 1. What we did
 
@@ -21,7 +22,8 @@ Skia. Two branches off `main`:
 | 7 | `829e9e78` Caller-scratch arena, transpose-skip, SIMD heat, diagnostic | Single AutoTMalloc per blur, cache-blocked transposes, precomputed decay tables + SkVx<4, double> inner, error-mode diagnostic test.                          |
 | 8 | `1749dc17` Progress report v1                                        | First version of this document.                                                                                                                               |
 | 9 | `8bacab42` SOA radix-2 FFT, real-input FFT, last-stage SIMD          | `SkComplex` (AOS) → `double* re, im` (SOA). Length-N → length-(N/2) complex FFT for real input via Makhoul pack/unsplit. SIMD on the final FFT stage.        |
-| 10| (this commit)                                                        | TODO checkboxes + this update with release-build numbers and the crossover analysis.                                                                          |
+| 10| `0cbd25e7` Refresh progress doc with release numbers + crossovers    | TODO checkboxes + release-build wall-clock + the σ-regime analysis (where DCT vs FwdEuler vs Gaussian each win).                                              |
+| 11| (this commit)                                                        | **Tier 3.9 phase 1: bilateral diffusion skeleton.** `SkSpectralBilateral.{h,cpp}` lands the Perona-Malik anisotropic-diffusion operator on A8 masks.          |
 
 The substrate that emerged from this work (in `src/core/`):
 
@@ -35,6 +37,9 @@ The substrate that emerged from this work (in `src/core/`):
 - `SkSpectralBlur.{h,cpp}` — `SkSpectralMaskBlurA8_FwdEuler` (integer-ALU
   stage) and `SkSpectralMaskBlurA8_DCT` (eigenmode stage). The framework's
   two-stage architecture made concrete.
+- `SkSpectralBilateral.{h,cpp}` — Perona-Malik anisotropic diffusion
+  with state-dependent edge weights `W_ij = exp(-(u_i - u_j)² / 2σ_range²)`.
+  This is the framework's `W_ij(φ)` machinery applied at the pixel level.
 - `tests/LatticeDCTTest.cpp` — round-trip and FFT-vs-direct sanity.
 - `tests/SpectralBlurParityTest.cpp` — parity + bench.
 - `tests/SpectralErrorModeTest.cpp` — spectral residual diagnostic.
@@ -418,3 +423,75 @@ I'd prioritize:
 The first two extend the framework's reach into capabilities Skia
 doesn't currently have, which is a stronger story than incrementally
 closing wall-clock against the existing Gaussian.
+
+## 8. Tier 3.9 — bilateral / state-dependent diffusion (in progress)
+
+This is where the framework's `W_ij(φ)` machinery actually earns its
+keep. Where the linear heat equation has a constant edge weight `W_ij^(0)`
+(1 between adjacent pixels, 0 elsewhere) and produces a Gaussian-like
+blur, the *adaptive* heat equation has a weight that depends on
+*pixel state*. The framework writes it as
+
+  W_ij(φ) = W_ij^(0) · g(φ_i, φ_j)
+
+with g a function of phase difference. For an image lattice, the
+discrete-graph specialization is anisotropic diffusion (Perona-Malik
+1990): `W_ij` drops where adjacent pixel intensities differ a lot,
+suppressing diffusion across edges while preserving it in flat regions.
+
+### 8.1 Phase 1 — skeleton (`SkSpectralBilateral`)
+
+Landed in this commit. Forward Euler on the 4-neighbor lattice with
+
+  du_i/dt = ∑_j W_ij · (u_j - u_i),
+  W_ij    = exp(-(u_i - u_j)² / (2 σ_range²))
+
+where the range kernel is precomputed once into a 511-entry table
+indexed by `Δ + 255` for `Δ ∈ [-255, 255]`. Two parameters at the API:
+
+- **σ_spatial** — controls passes (`N = 2 σ_spatial²`), same role as
+  the Gaussian σ in the linear heat-equation path.
+- **σ_range** — alpha-domain width of the range kernel; smaller →
+  sharper edges preserved, larger → closer to plain Gaussian.
+
+Stability: `Δt = 1/4` is fine because `W_ij ≤ 1` means the modified
+operator is always *less* diffusive than the plain heat equation, which
+already proved stable at `Δt = 1/4`.
+
+Why the Gaussian range kernel and not the framework's pure cosine
+form `g(φ_i, φ_j) = 1 + α cos(φ_i - φ_j)`? The cosine form is
+periodic in φ — alpha differences past one cycle would re-enable
+diffusion, which contradicts graphics intuition (more difference →
+less blur, *always*). The Gaussian kernel is the standard bilateral
+choice and gives monotone falloff. The cosine form is parametrically
+swappable once we have a Phase-9 BIP encoding of pixel state to drive
+it; phase 3 below.
+
+### 8.2 Phase 2 — validation tests *(next commit)*
+
+Three DEF_TESTs to land in `tests/SpectralBilateralTest.cpp`:
+
+1. **Flat-region invariance** — a uniform mask should pass through
+   essentially unchanged (all `W_ij = 1`, `(u_j - u_i) = 0`,
+   per-pixel update is exactly zero).
+2. **Gaussian limit** — at `σ_range → ∞` all `W_ij → 1`, and the
+   bilateral operator should reduce to the plain heat equation
+   (i.e., match `SkSpectralMaskBlurA8_FwdEuler` to within
+   floating-point precision plus uint8 quantization).
+3. **Edge preservation** — on a step-edge mask, compare bilateral
+   vs plain Gaussian: max gradient at the edge location should be
+   *much* larger under bilateral than under Gaussian for matched
+   `σ_spatial`.
+
+### 8.3 Phase 3 — Phase-9 BIP variant *(decision deferred)*
+
+After phase 2 lands, we'll have edge-preservation numbers that
+characterize the standard Gaussian-range-kernel bilateral. The
+question for phase 3 is whether re-encoding pixel state through
+Phase-9 BIP (bind α into a residue vector, compute similarity via
+`SkPhase9AcuteCount`) gives meaningfully different filtering
+behavior from the standard Gaussian kernel. If yes — proceed. If
+the BIP encoding just reproduces the Gaussian envelope at higher
+cost — note the result in the doc and skip implementation. This
+is the framework's "patch shrinks residual" discipline: don't add
+machinery that doesn't move the residual.
