@@ -344,6 +344,7 @@ gm_sources = [
   "$_gm/showmiplevels.cpp",
   "$_gm/simpleaaclip.cpp",
   "$_gm/simplerect.cpp",
+  "$_gm/spectraleffects.cpp",
   "$_gm/skbug1719.cpp",
   "$_gm/skbug_12212.cpp",
   "$_gm/skbug_257.cpp",
