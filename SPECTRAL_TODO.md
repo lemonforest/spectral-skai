@@ -156,9 +156,16 @@ framework's adaptive-Kuramoto language.
       Edge preservation is the new capability — Skia does not currently
       expose any mask filter that produces this output. *(Documented in
       SPECTRAL_PROGRESS.md §8.2.)*
-- [ ] **Phase-9 BIP variant** — encode pixel state through `SkPhase9BIP`
-      and use cosine-resonance `W_ij(φ) = 1 + α cos(φ_i - φ_j)` instead
-      of the Gaussian range kernel. Decision pending phase 2 numbers.
+- [ ] **Phase-9 BIP variant** — DEFERRED to multi-channel. With α
+      mapped to a half-cycle phase, the cosine-resonance form is the
+      raised-cosine window — a kernel-shape variant of the Gaussian,
+      not a different operator. For A8 (single-dim state) it doesn't
+      move the residual the standard kernel already minimizes. The
+      BIP form's natural home is ARGB32 / multi-channel, where its
+      bind-and-compare gives a clean integer-ALU joint-similarity
+      metric. Implement it as the primary kernel when ARGB32 lands;
+      use multi-dim Gaussian as the reference. Reasoning recorded in
+      SPECTRAL_PROGRESS.md §8.3.
 - [ ] **`SkBilateralMaskFilter` public API.** Wrap
       `SkSpectralBilateralBlurA8` behind an `SkMaskFilter` so it's
       reachable from `SkPaint::setMaskFilter(...)` and from public

@@ -515,15 +515,57 @@ but would diverge from the existing blur on the dst boundary; that
 choice is parked as a separate decision rather than swept under
 this commit.
 
-### 8.3 Phase 3 — Phase-9 BIP variant *(decision deferred)*
+### 8.3 Phase 3 — Phase-9 BIP variant: decision *(deferred until multi-channel)*
 
-After phase 2 lands, we'll have edge-preservation numbers that
-characterize the standard Gaussian-range-kernel bilateral. The
-question for phase 3 is whether re-encoding pixel state through
-Phase-9 BIP (bind α into a residue vector, compute similarity via
-`SkPhase9AcuteCount`) gives meaningfully different filtering
-behavior from the standard Gaussian kernel. If yes — proceed. If
-the BIP encoding just reproduces the Gaussian envelope at higher
-cost — note the result in the doc and skip implementation. This
-is the framework's "patch shrinks residual" discipline: don't add
-machinery that doesn't move the residual.
+The question I parked at the start of this tier was whether
+re-encoding pixel state through Phase-9 BIP — bind α into a residue
+vector and use cosine-resonance `W_ij = 1 + α_param · cos(φ_i - φ_j)`
+in place of the Gaussian range kernel — would meaningfully change
+the filter's behavior. Now that phase 2 has measured the standard
+form, the answer is **defer until multi-channel**, and the reasoning
+is worth recording.
+
+**The two kernels are filter-shape variants of the same family.** With
+the obvious mapping `φ = π·α/256` (half cycle to make the kernel
+monotone in |Δα|), the cosine form becomes
+
+  W_ij = 1 + α_param · cos(π · Δα / 256)
+
+which up to constants is the *raised-cosine* window — bell-shaped and
+peaked at Δα = 0, like the Gaussian, just with a sharper cutoff at
+the tails. Both produce edge-preserving smoothing; for our test mask
+(step edge, σ_spatial=4, σ_range=16) both would peg the bilateral's
+edge gradient at the source value (255 here) and we wouldn't be able
+to tell them apart on the metric we care about.
+
+**The BIP variant doesn't move the residual we have left.** Per the
+framework's own "patch shrinks residual" discipline, we don't add
+machinery that doesn't shrink the residual. Phase 2 already shows
+the bilateral preserving the step edge perfectly — there's nothing to
+shrink in this regime.
+
+**The BIP variant earns its keep in the multi-channel case.** Where
+BIP is genuinely the right tool is when pixel state is multi-
+dimensional — RGB or RGBA — and we want a *single* similarity metric
+that considers all channels simultaneously. The multiplicative-kernel
+form
+
+  W_ij = exp(-||p_i - p_j||² / 2σ²)
+
+with `||·||²` over R, G, B, A still works, but loses the framework's
+integer-ALU hot path and forces a multi-dim Gaussian table. The
+Phase-9 BIP form
+
+  φ_i = bind(R_atom · R_i, G_atom · G_i, B_atom · B_i, A_atom · A_i)
+  W_ij = SkPhase9AcuteCount(φ_i, φ_j) / D
+
+stays integer ALU end-to-end, and the residue vector naturally
+encodes joint similarity through binding. That's where the framework's
+substrate genuinely earns its keep — it's a multi-channel bilateral's
+native idiom.
+
+**Decision.** Skip BIP for the A8 path. When we extend to ARGB32 (the
+follow-on item in §9 of the TODO), implement the BIP-encoded similarity
+as the primary kernel and the multi-dim Gaussian as the reference. The
+substrate already in place (`SkPhase9BIP.h`) is exactly what's needed
+for that extension.
