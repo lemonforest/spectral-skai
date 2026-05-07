@@ -4,18 +4,29 @@
  * Use of this source code is governed by a BSD-style license that can be
  * found in the LICENSE file.
  *
- * Spectral mask blur — lattice-Laplacian heat-equation implementation.
+ * Spectral mask blur — two implementations of the lattice-Laplacian heat
+ * kernel e^{-tL} acting on an A8 mask, with t = σ²/2.
  *
- * Operator: discrete 5-point Laplacian on the image lattice, evolved by
- * Forward Euler at Δt = 1/4 (max stable for the 5-point stencil with unit
- * spacing). Pass count N satisfies N · Δt = σ²/2, i.e., N = 2σ², which
- * matches the Gaussian heat kernel e^{-tL} at t = σ²/2 in the small-k limit.
+ *  1. SkSpectralMaskBlurA8_FwdEuler — Forward Euler at Δt = 1/4 on the
+ *     5-point stencil with Dirichlet BC. Integer-ALU hot path
+ *     (the (neighbours)/4 update is a shift); per the framework's
+ *     two-stage architecture this is the integer-stage operator.
+ *     O(σ²) ops/pixel; first-order temporal error accumulates with σ.
  *
- * Faithful to the antikythera-maths spectral procedure: the lattice graph's
- * normal modes (DCT basis) carry the diffusion exactly; for finite passes
- * the operator is the lattice-Laplacian heat kernel, which converges to the
- * Gaussian as the grid spacing → 0. This implementation operates only on
- * SkMask::kA8_Format; other formats fall through to the FPU-ref Gaussian.
+ *  2. SkSpectralMaskBlurA8_DCT — closed-form heat kernel via the lattice
+ *     Laplacian's eigendecomposition (DCT-II, Neumann BC). Pointwise
+ *     multiplication of DCT coefficients by exp(−(σ²/2)·λ_{k,l}) followed
+ *     by inverse DCT. FPU-stage operator (lifted complex / trigonometric
+ *     channel). Exact in the time-domain (no discretization tax); only
+ *     space discretization (h=1) and float precision contribute error.
+ *     O(WH(W+H)) total — better-than-quadratic at large σ.
+ *
+ * SkSpectralMaskBlurA8 dispatches to one of the two paths. The default is
+ * the DCT path because it is more faithful to the framework's eigenmode
+ * primary object and produces tighter parity with the continuous Gaussian.
+ *
+ * All paths cover SkMask::kA8_Format only; other formats fall through to
+ * the FPU-ref Gaussian in SkMaskBlurFilter::blur.
  */
 
 #ifndef SkSpectralBlur_DEFINED
@@ -26,13 +37,23 @@
 class SkMask;
 class SkMaskBuilder;
 
-// Spectral mask blur for kA8_Format. Returns the (borderW, borderH) offset
-// applied to the destination, matching SkMaskBlurFilter::blur's contract.
-// Caller must ensure src.fFormat == SkMask::kA8_Format and at least one of
-// sigmaW/sigmaH is >= 2.0 (small-blur path is owned by the existing Gaussian).
+// Default dispatch — currently the DCT path.
 SkIPoint SkSpectralMaskBlurA8(double sigmaW,
                               double sigmaH,
                               const SkMask& src,
                               SkMaskBuilder* dst);
+
+// Forward Euler heat-equation path. Δt = 1/4 on the 5-point lattice
+// Laplacian; passes = ⌈2 σ²⌉. Dirichlet BC.
+SkIPoint SkSpectralMaskBlurA8_FwdEuler(double sigmaW,
+                                       double sigmaH,
+                                       const SkMask& src,
+                                       SkMaskBuilder* dst);
+
+// Closed-form lattice heat kernel via DCT. Neumann BC.
+SkIPoint SkSpectralMaskBlurA8_DCT(double sigmaW,
+                                  double sigmaH,
+                                  const SkMask& src,
+                                  SkMaskBuilder* dst);
 
 #endif

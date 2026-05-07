@@ -14,6 +14,7 @@
 #include "include/private/base/SkTemplates.h"
 #include "include/private/base/SkTo.h"
 #include "src/base/SkVx.h"
+#include "src/core/SkLatticeDCT.h"
 #include "src/core/SkMask.h"
 
 #include <algorithm>
@@ -129,48 +130,109 @@ void blit_src_into_dst_center(const SkMask& src, SkMaskBuilder* dst,
     }
 }
 
+// Common destination-prep used by both spectral paths: PrepareDestination,
+// then blit src into the center. Returns the (dstW, dstH, borderW, borderH).
+// On a degenerate dst (allocation failed), sets *outOk=false and returns.
+struct DstPrep {
+    int dstW, dstH;
+    int borderW, borderH;
+    bool ok;
+};
+
+DstPrep prepare_dst(double sigmaW, double sigmaH,
+                    const SkMask& src, SkMaskBuilder* dst) {
+    DstPrep p{};
+    p.borderW = SkScalarCeilToInt(SkDoubleToScalar(sigmaW * 3.0));
+    p.borderH = SkScalarCeilToInt(SkDoubleToScalar(sigmaH * 3.0));
+    *dst = SkMaskBuilder::PrepareDestination(p.borderW, p.borderH, src);
+    if (src.fImage == nullptr) {
+        p.ok = false;
+        p.dstW = p.dstH = 0;
+        return p;  // caller returns {borderW, borderH} (empty-mask case)
+    }
+    if (dst->fImage == nullptr) {
+        dst->bounds().setEmpty();
+        p.ok = false;
+        return p;  // caller returns {0, 0}
+    }
+    p.dstW = dst->fBounds.width();
+    p.dstH = dst->fBounds.height();
+    SkASSERT(p.dstW > 0 && p.dstH > 0);
+    blit_src_into_dst_center(src, dst, p.borderW, p.borderH);
+    p.ok = true;
+    return p;
+}
+
 }  // namespace
+
+SkIPoint SkSpectralMaskBlurA8_FwdEuler(double sigmaW,
+                                       double sigmaH,
+                                       const SkMask& src,
+                                       SkMaskBuilder* dst) {
+    SkASSERT(dst != nullptr);
+    SkASSERT(src.fFormat == SkMask::kA8_Format);
+
+    const DstPrep p = prepare_dst(sigmaW, sigmaH, src, dst);
+    if (!p.ok) {
+        if (src.fImage == nullptr) return {p.borderW, p.borderH};
+        return {0, 0};
+    }
+
+    const int    passes = passes_for_sigma(sigmaW, sigmaH);
+    const size_t N      = SkToSizeT(p.dstW) * SkToSizeT(p.dstH);
+    skia_private::AutoTMalloc<uint8_t> scratch(N);
+    uint8_t* a = dst->image();
+    uint8_t* b = scratch.get();
+
+    for (int pi = 0; pi < passes; ++pi) {
+        heat_pass(a, b, p.dstW, p.dstH);
+        std::swap(a, b);
+    }
+    if (a != dst->image()) {
+        std::memcpy(dst->image(), a, N);
+    }
+
+    return {p.borderW, p.borderH};
+}
+
+SkIPoint SkSpectralMaskBlurA8_DCT(double sigmaW,
+                                  double sigmaH,
+                                  const SkMask& src,
+                                  SkMaskBuilder* dst) {
+    SkASSERT(dst != nullptr);
+    SkASSERT(src.fFormat == SkMask::kA8_Format);
+
+    const DstPrep p = prepare_dst(sigmaW, sigmaH, src, dst);
+    if (!p.ok) {
+        if (src.fImage == nullptr) return {p.borderW, p.borderH};
+        return {0, 0};
+    }
+
+    const size_t N = SkToSizeT(p.dstW) * SkToSizeT(p.dstH);
+    skia_private::AutoTMalloc<double> work(N);
+    skia_private::AutoTMalloc<double> spec(N);
+
+    // Lift uint8 → double, run DCT-II, apply heat kernel transfer, run
+    // inverse DCT-III, clamp and store.
+    uint8_t* dstImg = dst->image();
+    for (size_t i = 0; i < N; ++i) work[i] = static_cast<double>(dstImg[i]);
+
+    SkDCT2_2d(work.get(), spec.get(), p.dstW, p.dstH);
+    SkApplyLatticeHeatKernel(spec.get(), p.dstW, p.dstH, sigmaW, sigmaH);
+    SkDCT3_2d(spec.get(), work.get(), p.dstW, p.dstH);
+
+    for (size_t i = 0; i < N; ++i) {
+        const double v = std::round(work[i]);
+        const int    iv = (v < 0.0) ? 0 : (v > 255.0) ? 255 : static_cast<int>(v);
+        dstImg[i] = static_cast<uint8_t>(iv);
+    }
+    return {p.borderW, p.borderH};
+}
 
 SkIPoint SkSpectralMaskBlurA8(double sigmaW,
                               double sigmaH,
                               const SkMask& src,
                               SkMaskBuilder* dst) {
-    SkASSERT(dst != nullptr);
-    SkASSERT(src.fFormat == SkMask::kA8_Format);
-
-    const int borderW = SkScalarCeilToInt(SkDoubleToScalar(sigmaW * 3.0));
-    const int borderH = SkScalarCeilToInt(SkDoubleToScalar(sigmaH * 3.0));
-
-    *dst = SkMaskBuilder::PrepareDestination(borderW, borderH, src);
-    if (src.fImage == nullptr) {
-        return {borderW, borderH};
-    }
-    if (dst->fImage == nullptr) {
-        dst->bounds().setEmpty();
-        return {0, 0};
-    }
-
-    const int dstW = dst->fBounds.width();
-    const int dstH = dst->fBounds.height();
-    SkASSERT(dstW > 0 && dstH > 0);
-
-    blit_src_into_dst_center(src, dst, borderW, borderH);
-
-    const int    passes = passes_for_sigma(sigmaW, sigmaH);
-    const size_t N      = SkToSizeT(dstW) * SkToSizeT(dstH);
-    skia_private::AutoTMalloc<uint8_t> scratch(N);
-    uint8_t* a = dst->image();
-    uint8_t* b = scratch.get();
-
-    for (int p = 0; p < passes; ++p) {
-        heat_pass(a, b, dstW, dstH);
-        std::swap(a, b);
-    }
-
-    // Final result is in 'a'. If 'a' is the scratch, copy back.
-    if (a != dst->image()) {
-        std::memcpy(dst->image(), a, N);
-    }
-
-    return {borderW, borderH};
+    // Default: DCT (closed-form on the lattice Laplacian eigenbasis).
+    return SkSpectralMaskBlurA8_DCT(sigmaW, sigmaH, src, dst);
 }

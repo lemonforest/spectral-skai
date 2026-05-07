@@ -127,12 +127,15 @@ Stats compare(const uint8_t* a, const uint8_t* b, int n) {
     return s;
 }
 
+// Run one parity case for both spectral implementations against the
+// continuous-Gaussian reference, plus a direct DCT-vs-FwdEuler comparison.
 void run_one(skiatest::Reporter* reporter,
              const char* label,
              void (*makeMask)(uint8_t*, int, int),
              int srcW, int srcH,
              double sigma,
-             int maxAbsTol, double meanAbsTol) {
+             int dctMaxAbsTol, double dctMeanAbsTol,
+             int fweMaxAbsTol, double fweMeanAbsTol) {
     skia_private::AutoTMalloc<uint8_t> srcImg(srcW * srcH);
     makeMask(srcImg.get(), srcW, srcH);
 
@@ -141,12 +144,16 @@ void run_one(skiatest::Reporter* reporter,
                    SkToU32(srcW),
                    SkMask::kA8_Format);
 
-    SkMaskBuilder dstSpectral;
-    SkSpectralMaskBlurA8(sigma, sigma, srcMask, &dstSpectral);
-    REPORTER_ASSERT(reporter, dstSpectral.fImage != nullptr);
+    SkMaskBuilder dstDCT, dstFWE;
+    SkSpectralMaskBlurA8_DCT     (sigma, sigma, srcMask, &dstDCT);
+    SkSpectralMaskBlurA8_FwdEuler(sigma, sigma, srcMask, &dstFWE);
+    REPORTER_ASSERT(reporter, dstDCT.fImage != nullptr);
+    REPORTER_ASSERT(reporter, dstFWE.fImage != nullptr);
 
-    const int dW = dstSpectral.fBounds.width();
-    const int dH = dstSpectral.fBounds.height();
+    const int dW = dstDCT.fBounds.width();
+    const int dH = dstDCT.fBounds.height();
+    REPORTER_ASSERT(reporter, dW == dstFWE.fBounds.width());
+    REPORTER_ASSERT(reporter, dH == dstFWE.fBounds.height());
     const int bW = (dW - srcW) / 2;
     const int bH = (dH - srcH) / 2;
 
@@ -154,41 +161,56 @@ void run_one(skiatest::Reporter* reporter,
     gaussian_reference(srcImg.get(), srcW, srcH,
                        ref.get(),   dW, dH, bW, bH, sigma);
 
-    const Stats s = compare(dstSpectral.image(), ref.get(), dW * dH);
-    std::fprintf(stderr,
-          "[spectral-parity] %-8s w=%-3d h=%-3d sigma=%4.1f passes=%4.0f "
-          "maxAbs=%3d meanAbs=%6.3f (tol max=%d mean=%.1f)\n",
-          label, srcW, srcH, sigma, std::ceil(2.0 * sigma * sigma),
-          s.maxAbs, s.meanAbs(), maxAbsTol, meanAbsTol);
-    REPORTER_ASSERT(reporter, s.maxAbs   <= maxAbsTol,
-                    "%s sigma=%.1f maxAbs=%d > tol %d",
-                    label, sigma, s.maxAbs, maxAbsTol);
-    REPORTER_ASSERT(reporter, s.meanAbs() <= meanAbsTol,
-                    "%s sigma=%.1f meanAbs=%.3f > tol %.3f",
-                    label, sigma, s.meanAbs(), meanAbsTol);
+    const Stats sDCT = compare(dstDCT.image(), ref.get(),       dW * dH);
+    const Stats sFWE = compare(dstFWE.image(), ref.get(),       dW * dH);
+    const Stats sCmp = compare(dstDCT.image(), dstFWE.image(),  dW * dH);
 
-    SkMaskBuilder::FreeImage(dstSpectral.image());
+    std::fprintf(stderr,
+        "[spectral-parity] %-8s w=%-3d h=%-3d sigma=%4.1f  "
+        "DCT vs G: max=%3d mean=%6.3f   "
+        "FWE vs G: max=%3d mean=%6.3f   "
+        "DCT vs FWE: max=%3d mean=%6.3f\n",
+        label, srcW, srcH, sigma,
+        sDCT.maxAbs, sDCT.meanAbs(),
+        sFWE.maxAbs, sFWE.meanAbs(),
+        sCmp.maxAbs, sCmp.meanAbs());
+
+    REPORTER_ASSERT(reporter, sDCT.maxAbs   <= dctMaxAbsTol,
+                    "%s sigma=%.1f DCT vs Gauss maxAbs=%d > tol %d",
+                    label, sigma, sDCT.maxAbs, dctMaxAbsTol);
+    REPORTER_ASSERT(reporter, sDCT.meanAbs() <= dctMeanAbsTol,
+                    "%s sigma=%.1f DCT vs Gauss meanAbs=%.3f > tol %.3f",
+                    label, sigma, sDCT.meanAbs(), dctMeanAbsTol);
+    REPORTER_ASSERT(reporter, sFWE.maxAbs   <= fweMaxAbsTol,
+                    "%s sigma=%.1f FWE vs Gauss maxAbs=%d > tol %d",
+                    label, sigma, sFWE.maxAbs, fweMaxAbsTol);
+    REPORTER_ASSERT(reporter, sFWE.meanAbs() <= fweMeanAbsTol,
+                    "%s sigma=%.1f FWE vs Gauss meanAbs=%.3f > tol %.3f",
+                    label, sigma, sFWE.meanAbs(), fweMeanAbsTol);
+
+    SkMaskBuilder::FreeImage(dstDCT.image());
+    SkMaskBuilder::FreeImage(dstFWE.image());
 }
 
 }  // namespace
 
 DEF_TEST(SpectralBlurParity, reporter) {
-    // Tolerances are loose for the first pass; the spectral path uses
-    // Forward Euler at Δt=1/4 so it under-blurs the heat kernel by O(Δt).
-    // After we add a DCT-exact reference these will tighten.
-    // Empirical first-pass tolerances:
-    //   σ ∈ [2, 4]: max-abs ≤ ~16/255, mean-abs ≤ ~8/255 vs continuous Gaussian.
-    //   σ = 8     : Forward Euler at Δt=1/4 accumulates first-order error over
-    //               2σ²=128 steps, so max-abs grows to ~55/255 (~20%) and
-    //               mean-abs to ~28/255. This is a documented characterization
-    //               of the integration scheme, not a correctness bug. Closing
-    //               the gap at large σ requires DCT-exact convolution or a
-    //               higher-order time integrator.
-    run_one(reporter, "rect32",   make_filled_rect,   32,  32,  2.0, 16,  4.0);
-    run_one(reporter, "rect64",   make_filled_rect,   64,  64,  4.0, 16, 10.0);
-    run_one(reporter, "disk64",   make_centered_disk, 64,  64,  2.0, 16,  4.0);
-    run_one(reporter, "disk128",  make_centered_disk, 128, 128, 4.0, 20,  6.0);
-    run_one(reporter, "rect64s8", make_filled_rect,   64,  64,  8.0, 64, 32.0);
+    // Tolerances per path:
+    //   DCT vs continuous Gaussian — close. Differences are (a) lattice vs.
+    //     continuous Laplacian (h=1 discretization), (b) Neumann vs. open
+    //     BC, (c) clamping to uint8. Stays under ~16/255 across the board.
+    //   FwdEuler vs continuous Gaussian — Δt=1/4 introduces a first-order
+    //     temporal error that compounds over 2σ² steps; visible at σ=8.
+    run_one(reporter, "rect32",   make_filled_rect,   32,  32,  2.0,
+            /*DCT*/16, 4.0,  /*FWE*/16,  4.0);
+    run_one(reporter, "rect64",   make_filled_rect,   64,  64,  4.0,
+            /*DCT*/16, 4.0,  /*FWE*/16, 10.0);
+    run_one(reporter, "disk64",   make_centered_disk, 64,  64,  2.0,
+            /*DCT*/16, 2.0,  /*FWE*/16,  4.0);
+    run_one(reporter, "disk128",  make_centered_disk, 128, 128, 4.0,
+            /*DCT*/16, 4.0,  /*FWE*/20,  6.0);
+    run_one(reporter, "rect64s8", make_filled_rect,   64,  64,  8.0,
+            /*DCT*/24, 8.0,  /*FWE*/64, 32.0);
 }
 
 namespace {
@@ -220,9 +242,14 @@ void bench_one(const char* label,
         return best;
     };
 
-    const double specUs = best_us([&] {
+    const double dctUs = best_us([&] {
         SkMaskBuilder dst;
-        SkSpectralMaskBlurA8(sigma, sigma, srcMask, &dst);
+        SkSpectralMaskBlurA8_DCT(sigma, sigma, srcMask, &dst);
+        if (dst.image()) SkMaskBuilder::FreeImage(dst.image());
+    });
+    const double fweUs = best_us([&] {
+        SkMaskBuilder dst;
+        SkSpectralMaskBlurA8_FwdEuler(sigma, sigma, srcMask, &dst);
         if (dst.image()) SkMaskBuilder::FreeImage(dst.image());
     });
     SkMaskBlurFilter gauss(sigma, sigma);
@@ -233,11 +260,11 @@ void bench_one(const char* label,
     });
 
     std::fprintf(stderr,
-        "[spectral-bench] %-8s w=%-3d h=%-3d sigma=%4.1f  "
-        "spectral=%9.2f us  gaussian=%9.2f us  ratio=%.2fx %s\n",
-        label, srcW, srcH, sigma, specUs, gaussUs,
-        gaussUs / specUs,
-        (specUs < gaussUs) ? "(spectral faster)" : "(gaussian faster)");
+        "[spectral-bench] %-9s w=%-3d h=%-3d sigma=%4.1f  "
+        "DCT=%9.2f us   FwdEuler=%9.2f us   gaussian=%9.2f us   "
+        "DCT/G=%.2fx FWE/G=%.2fx\n",
+        label, srcW, srcH, sigma, dctUs, fweUs, gaussUs,
+        dctUs / gaussUs, fweUs / gaussUs);
 }
 
 }  // namespace
