@@ -9,6 +9,7 @@
 
 #include "include/core/SkTypes.h"
 #include "include/private/base/SkTemplates.h"
+#include "src/base/SkVx.h"
 #include "src/core/SkRadix2FFT.h"
 
 #include <algorithm>
@@ -187,40 +188,66 @@ void dct3_1d(const double* in, double* out, int N) {
     fft_dct3_1d(in, out, N, tw.get(), ph.get(), wk.get());
 }
 
-// ---------------- 2D dispatch with hoisted tables --------------------------
+// ---------------- 2D dispatch with single-arena scratch + transpose-skip ----
 //
-// Precompute the FFT twiddles and Makhoul phase tables for W and H once
-// per 2D transform, then reuse across the H row + W column 1D operations.
+// One AutoTMalloc per 2D transform; everything below is sub-allocated from
+// it. Two row passes back-to-back (no strided column pass) — the second pass
+// operates on a cache-blocked transpose of the first pass's output, then
+// another transpose lays the result back into row-major order. Both
+// transposes are O(W·H) but cache-friendly (B×B blocks fit in L1).
 
 struct AxisPlan {
     int N;
-    SkComplex* tw;          // length N/2 (or null when direct path)
-    SkComplex* ph;          // length N
+    SkComplex* tw;          // length N/2 (FFT path)
+    SkComplex* ph;          // length N    (FFT path)
     bool       useFFT;
-    double*    matrix;      // (N x N) when direct path
+    double*    matrix;      // (N x N)     (direct path)
 };
 
-void make_axis_plan(int N,
-                    skia_private::AutoTMalloc<SkComplex>& twHolder,
-                    skia_private::AutoTMalloc<SkComplex>& phHolder,
-                    skia_private::AutoTMalloc<double>&    mxHolder,
-                    AxisPlan* plan) {
+// Round up to alignof(T).
+template <typename T>
+T* arena_alloc(uint8_t** cursor, size_t n) {
+    constexpr size_t kAlign = alignof(T);
+    uintptr_t ip = reinterpret_cast<uintptr_t>(*cursor);
+    ip = (ip + kAlign - 1) & ~static_cast<uintptr_t>(kAlign - 1);
+    T* result = reinterpret_cast<T*>(ip);
+    *cursor = reinterpret_cast<uint8_t*>(result + n);
+    return result;
+}
+
+// Bytes for an axis plan's scratch (twiddles+phase OR matrix).
+size_t axis_plan_bytes(int N) {
+    if (SkIsPow2(N) && N >= 2) {
+        return SkToSizeT(N) / 2 * sizeof(SkComplex)        // tw
+             + SkToSizeT(N)     * sizeof(SkComplex)        // ph
+             + alignof(SkComplex) * 2;
+    }
+    return SkToSizeT(N) * SkToSizeT(N) * sizeof(double)
+         + alignof(double);
+}
+
+size_t total_arena_bytes(int W, int H) {
+    return axis_plan_bytes(W)
+         + axis_plan_bytes(H)
+         + std::max(W, H) * sizeof(SkComplex) + alignof(SkComplex)  // FFT work
+         + 2 * SkToSizeT(W) * SkToSizeT(H) * sizeof(double)         // tmp + tmpT
+         + alignof(double) * 4;
+}
+
+void make_axis_plan(int N, uint8_t** cursor, AxisPlan* plan) {
     plan->N      = N;
     plan->useFFT = SkIsPow2(N) && N >= 2;
     if (plan->useFFT) {
-        twHolder.reset(N / 2);
-        phHolder.reset(N);
-        SkRadix2FFTComputeTwiddles(N, twHolder.get());
-        compute_makhoul_phase(N, phHolder.get());
-        plan->tw = twHolder.get();
-        plan->ph = phHolder.get();
+        plan->tw     = arena_alloc<SkComplex>(cursor, N / 2);
+        plan->ph     = arena_alloc<SkComplex>(cursor, N);
         plan->matrix = nullptr;
+        SkRadix2FFTComputeTwiddles(N, plan->tw);
+        compute_makhoul_phase(N, plan->ph);
     } else {
-        mxHolder.reset(SkToSizeT(N) * SkToSizeT(N));
-        build_dct_matrix(mxHolder.get(), N);
-        plan->matrix = mxHolder.get();
+        plan->matrix = arena_alloc<double>(cursor, SkToSizeT(N) * SkToSizeT(N));
         plan->tw = nullptr;
         plan->ph = nullptr;
+        build_dct_matrix(plan->matrix, N);
     }
 }
 
@@ -238,35 +265,56 @@ void apply_dct3_with_plan(const double* in, double* out, const AxisPlan& plan,
     else             apply_matrix_T(plan.matrix, in, out, plan.N);
 }
 
+// Cache-blocked transpose: dst[x*srcH + y] = src[y*srcW + x].
+// B=8 → 8×8 doubles = 512 B = 8 cache lines, fits in L1 with room.
+constexpr int kTransposeBlock = 8;
+
+void transpose_blocked(const double* src, double* dst, int srcW, int srcH) {
+    SkASSERT(src != dst);
+    for (int yo = 0; yo < srcH; yo += kTransposeBlock) {
+        const int yE = std::min(yo + kTransposeBlock, srcH);
+        for (int xo = 0; xo < srcW; xo += kTransposeBlock) {
+            const int xE = std::min(xo + kTransposeBlock, srcW);
+            for (int y = yo; y < yE; ++y) {
+                const double* sRow = src + y * srcW;
+                for (int x = xo; x < xE; ++x) {
+                    dst[x * srcH + y] = sRow[x];
+                }
+            }
+        }
+    }
+}
+
 void transform_2d(const double* in, double* out, int W, int H,
                   bool forward) {
     SkASSERT(in != nullptr && out != nullptr);
     SkASSERT(W > 0 && H > 0);
 
-    skia_private::AutoTMalloc<SkComplex> twW, twH, phW, phH;
-    skia_private::AutoTMalloc<double>    mxW, mxH;
-    AxisPlan planW{}, planH{};
-    make_axis_plan(W, twW, phW, mxW, &planW);
-    make_axis_plan(H, twH, phH, mxH, &planH);
+    // One allocation; sub-allocate everything from it.
+    skia_private::AutoTMalloc<uint8_t> arena(total_arena_bytes(W, H));
+    uint8_t* cursor = arena.get();
 
-    skia_private::AutoTMalloc<double>    tmp(SkToSizeT(W) * SkToSizeT(H));
-    skia_private::AutoTMalloc<double>    col(2 * std::max(W, H));
-    skia_private::AutoTMalloc<SkComplex> work(std::max(W, H));
-    double* colIn  = col.get();
-    double* colOut = col.get() + std::max(W, H);
+    AxisPlan planW{}, planH{};
+    make_axis_plan(W, &cursor, &planW);
+    make_axis_plan(H, &cursor, &planH);
+    SkComplex* fftWork = arena_alloc<SkComplex>(&cursor, std::max(W, H));
+    double*    tmp     = arena_alloc<double>(&cursor, SkToSizeT(W) * SkToSizeT(H));
+    double*    tmpT    = arena_alloc<double>(&cursor, SkToSizeT(W) * SkToSizeT(H));
 
     auto rowOp = forward ? apply_dct2_with_plan : apply_dct3_with_plan;
 
+    // Pass 1: in (W rows) → tmp. Both stride-1.
     for (int y = 0; y < H; ++y) {
-        for (int x = 0; x < W; ++x) colIn[x] = in[y * W + x];
-        rowOp(colIn, colOut, planW, work.get());
-        for (int x = 0; x < W; ++x) tmp[y * W + x] = colOut[x];
+        rowOp(in + y * W, tmp + y * W, planW, fftWork);
     }
+    // Cache-blocked transpose so pass 2 is also stride-1 on the H axis.
+    transpose_blocked(tmp, tmpT, W, H);
+
+    // Pass 2: tmpT (H rows of length-H each, originally columns) → tmp.
     for (int x = 0; x < W; ++x) {
-        for (int y = 0; y < H; ++y) colIn[y] = tmp[y * W + x];
-        rowOp(colIn, colOut, planH, work.get());
-        for (int y = 0; y < H; ++y) out[y * W + x] = colOut[y];
+        rowOp(tmpT + x * H, tmp + x * H, planH, fftWork);
     }
+    transpose_blocked(tmp, out, H, W);
 }
 
 }  // namespace
@@ -298,18 +346,33 @@ void SkApplyLatticeHeatKernel(double* dctCoeffs,
     SkASSERT(W > 0 && H > 0);
     SkASSERT(sigmaX >= 0 && sigmaY >= 0);
 
-    skia_private::AutoTMalloc<double> lambdaX(W);
-    skia_private::AutoTMalloc<double> lambdaY(H);
-    for (int k = 0; k < W; ++k) lambdaX[k] = 2.0 * (1.0 - std::cos(kPi * k / W));
-    for (int l = 0; l < H; ++l) lambdaY[l] = 2.0 * (1.0 - std::cos(kPi * l / H));
-
+    // Precompute the per-axis decay tables. Previously the inner k-loop
+    // re-evaluated exp(-tx · λ_k^x) on every (l, k) — that's W·H exp calls
+    // for an answer that depends only on k. Now we evaluate W + H exp calls
+    // total, then the inner loop is just multiplies.
     const double tx = 0.5 * sigmaX * sigmaX;
     const double ty = 0.5 * sigmaY * sigmaY;
+    skia_private::AutoTMalloc<double> rowDecay(W);
+    skia_private::AutoTMalloc<double> colDecay(H);
+    for (int k = 0; k < W; ++k) {
+        rowDecay[k] = std::exp(-tx * 2.0 * (1.0 - std::cos(kPi * k / W)));
+    }
     for (int l = 0; l < H; ++l) {
-        const double colDecay = std::exp(-ty * lambdaY[l]);
-        for (int k = 0; k < W; ++k) {
-            const double rowDecay = std::exp(-tx * lambdaX[k]);
-            dctCoeffs[l * W + k] *= rowDecay * colDecay;
+        colDecay[l] = std::exp(-ty * 2.0 * (1.0 - std::cos(kPi * l / H)));
+    }
+
+    // SIMD inner loop: row[k] *= rowDecay[k] · colDecay[l] for all k.
+    using Vec = skvx::Vec<4, double>;
+    for (int l = 0; l < H; ++l) {
+        const Vec    colV(colDecay[l]);
+        double*      row = dctCoeffs + l * W;
+        const double cd  = colDecay[l];
+        int k = 0;
+        for (; k + 4 <= W; k += 4) {
+            const Vec v = Vec::Load(row + k);
+            const Vec d = Vec::Load(rowDecay.get() + k);
+            (v * d * colV).store(row + k);
         }
+        for (; k < W; ++k) row[k] *= rowDecay[k] * cd;
     }
 }
