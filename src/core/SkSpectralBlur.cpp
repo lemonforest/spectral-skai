@@ -211,6 +211,58 @@ SkIPoint SkSpectralMaskBlurA8_FwdEuler(double sigmaW,
     return {p.borderW, p.borderH};
 }
 
+namespace {
+
+// SSoT operator: apply the lattice Laplacian heat kernel e^{-tL} to an
+// A8 buffer in place. Pads to next-pow-2 internally for the FFT-based
+// DCT, then crops back to the original (W × H) dimensions on the way
+// out. This is the actual *operator*; everything else (mask-filter
+// border expansion, RGBA channel deinterleaving, image-filter pipeline
+// integration) is plumbing that calls this.
+//
+// The pad-to-pow2 approach changes the operator slightly (Neumann
+// reflections occur at the padded boundary, not the natural one) but
+// for callers using a 3σ halo around their content the difference is
+// numerically tiny and bounded by the parity test in
+// SpectralBlurParityTest.
+void apply_spectral_heat_kernel_a8(int W, int H, uint8_t* buf,
+                                    double sigmaX, double sigmaY) {
+    SkASSERT(buf != nullptr);
+    SkASSERT(W > 0 && H > 0);
+
+    const int    padW  = SkNextPow2(W);
+    const int    padH  = SkNextPow2(H);
+    const size_t N     = SkToSizeT(padW) * SkToSizeT(padH);
+    skia_private::AutoTMalloc<double> work(N);
+    skia_private::AutoTMalloc<double> spec(N);
+
+    // Lift uint8 → double, copy buf into top-left of padded grid, zero
+    // the right and bottom strips.
+    std::memset(work.get(), 0, N * sizeof(double));
+    for (int y = 0; y < H; ++y) {
+        const uint8_t* srcRow = buf + y * W;
+        double*        dstRow = work.get() + y * padW;
+        for (int x = 0; x < W; ++x) dstRow[x] = static_cast<double>(srcRow[x]);
+    }
+
+    SkDCT2_2d(work.get(), spec.get(), padW, padH);
+    SkApplyLatticeHeatKernel(spec.get(), padW, padH, sigmaX, sigmaY);
+    SkDCT3_2d(spec.get(), work.get(), padW, padH);
+
+    // Crop back to (W × H), clamping to uint8.
+    for (int y = 0; y < H; ++y) {
+        uint8_t*      dstRow = buf       + y * W;
+        const double* srcRow = work.get() + y * padW;
+        for (int x = 0; x < W; ++x) {
+            const double v  = std::round(srcRow[x]);
+            const int    iv = (v < 0.0) ? 0 : (v > 255.0) ? 255 : static_cast<int>(v);
+            dstRow[x] = static_cast<uint8_t>(iv);
+        }
+    }
+}
+
+}  // namespace
+
 SkIPoint SkSpectralMaskBlurA8_DCT(double sigmaW,
                                   double sigmaH,
                                   const SkMask& src,
@@ -224,42 +276,10 @@ SkIPoint SkSpectralMaskBlurA8_DCT(double sigmaW,
         return {0, 0};
     }
 
-    // Pad the working grid to next power of 2 in each dimension so the
-    // FFT-based DCT fast path engages. The added pad is zero (extends the
-    // implicit dst-is-zero-outside-the-mask assumption); the source mass is
-    // already inside a 3σ border, so reflections off the padded boundary
-    // do not affect pixels within the original (p.dstW × p.dstH) region
-    // beyond a small numerical drift (verified by parity test).
-    const int padW = SkNextPow2(p.dstW);
-    const int padH = SkNextPow2(p.dstH);
-    const size_t N = SkToSizeT(padW) * SkToSizeT(padH);
-    skia_private::AutoTMalloc<double> work(N);
-    skia_private::AutoTMalloc<double> spec(N);
-
-    uint8_t* dstImg = dst->image();
-    // Lift uint8 → double, copy dst into top-left of padded grid, zero
-    // the right and bottom strips.
-    std::memset(work.get(), 0, N * sizeof(double));
-    for (int y = 0; y < p.dstH; ++y) {
-        const uint8_t* srcRow = dstImg + y * p.dstW;
-        double*        dstRow = work.get() + y * padW;
-        for (int x = 0; x < p.dstW; ++x) dstRow[x] = static_cast<double>(srcRow[x]);
-    }
-
-    SkDCT2_2d(work.get(), spec.get(), padW, padH);
-    SkApplyLatticeHeatKernel(spec.get(), padW, padH, sigmaW, sigmaH);
-    SkDCT3_2d(spec.get(), work.get(), padW, padH);
-
-    // Crop back to (p.dstW × p.dstH), clamping.
-    for (int y = 0; y < p.dstH; ++y) {
-        uint8_t*      dstRow = dstImg     + y * p.dstW;
-        const double* srcRow = work.get() + y * padW;
-        for (int x = 0; x < p.dstW; ++x) {
-            const double v = std::round(srcRow[x]);
-            const int    iv = (v < 0.0) ? 0 : (v > 255.0) ? 255 : static_cast<int>(v);
-            dstRow[x] = static_cast<uint8_t>(iv);
-        }
-    }
+    // Mask-filter shape: dst already has src blitted into its centre with
+    // a 3σ halo of zeros. Apply the operator in place on the dst buffer.
+    apply_spectral_heat_kernel_a8(p.dstW, p.dstH, dst->image(),
+                                   sigmaW, sigmaH);
     return {p.borderW, p.borderH};
 }
 
@@ -282,4 +302,70 @@ SkIPoint SkSpectralMaskBlur(double sigmaW,
     skia_private::AutoTMalloc<uint8_t> alphaBuf;
     const SkMask alpha = SkExtractAlphaToA8(src, &alphaBuf);
     return SkSpectralMaskBlurA8(sigmaW, sigmaH, alpha, dst);
+}
+
+// 4-channel blur: deinterleave RGBA into 4 A8 planes, run the operator
+// on each, reinterleave. Same-size in/out — no mask-filter-style border
+// expansion. Channel-independent (no joint similarity).
+void SkSpectralBlurRGBA8888(int W, int H,
+                             const uint8_t* src, size_t srcRowBytes,
+                             uint8_t* dst,       size_t dstRowBytes,
+                             double sigmaX,
+                             double sigmaY) {
+    SkASSERT(src && dst);
+    SkASSERT(W > 0 && H > 0);
+    SkASSERT(sigmaX >= 0 && sigmaY >= 0);
+    SkASSERT(srcRowBytes >= SkToSizeT(W) * 4);
+    SkASSERT(dstRowBytes >= SkToSizeT(W) * 4);
+
+    // No-blur fast path.
+    if (sigmaX <= 0 && sigmaY <= 0) {
+        for (int y = 0; y < H; ++y) {
+            std::memcpy(dst + y * dstRowBytes,
+                        src + y * srcRowBytes,
+                        SkToSizeT(W) * 4);
+        }
+        return;
+    }
+
+    const size_t plane = SkToSizeT(W) * SkToSizeT(H);
+    skia_private::AutoTMalloc<uint8_t> r(plane), g(plane), b(plane), a(plane);
+
+    // Deinterleave once.
+    for (int y = 0; y < H; ++y) {
+        const uint8_t* sRow = src + y * srcRowBytes;
+        uint8_t* rRow = r.get() + y * W;
+        uint8_t* gRow = g.get() + y * W;
+        uint8_t* bRow = b.get() + y * W;
+        uint8_t* aRow = a.get() + y * W;
+        for (int x = 0; x < W; ++x) {
+            const uint8_t* p = sRow + x * 4;
+            rRow[x] = p[0];
+            gRow[x] = p[1];
+            bRow[x] = p[2];
+            aRow[x] = p[3];
+        }
+    }
+
+    // Apply the SSoT operator to each channel in place.
+    apply_spectral_heat_kernel_a8(W, H, r.get(), sigmaX, sigmaY);
+    apply_spectral_heat_kernel_a8(W, H, g.get(), sigmaX, sigmaY);
+    apply_spectral_heat_kernel_a8(W, H, b.get(), sigmaX, sigmaY);
+    apply_spectral_heat_kernel_a8(W, H, a.get(), sigmaX, sigmaY);
+
+    // Reinterleave.
+    for (int y = 0; y < H; ++y) {
+        const uint8_t* rRow = r.get() + y * W;
+        const uint8_t* gRow = g.get() + y * W;
+        const uint8_t* bRow = b.get() + y * W;
+        const uint8_t* aRow = a.get() + y * W;
+        uint8_t* dRow = dst + y * dstRowBytes;
+        for (int x = 0; x < W; ++x) {
+            uint8_t* p = dRow + x * 4;
+            p[0] = rRow[x];
+            p[1] = gRow[x];
+            p[2] = bRow[x];
+            p[3] = aRow[x];
+        }
+    }
 }

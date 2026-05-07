@@ -110,14 +110,32 @@ in release build at typical text-rendering mask sizes.
 ## Tier 2 — extend to other Skia primitives
 
 ### 4. `SkBlurImageFilter` (image-filter Gaussian)
-Same heat-kernel math, different entry point. Currently goes through
-`SkBlurEngine` which has a separable-Gaussian implementation. The spectral
-path generalizes cleanly because image filters operate on RGBA8 / F16
-buffers — same DCT machinery, four (or three + alpha) channels.
+Same heat-kernel math, different entry point. Spectral path generalizes
+to image-filter use because image filters operate on RGBA8 buffers —
+same DCT machinery, four channels.
 
-- [ ] Add `SkSpectralImageBlur` as a `SkBlurEngine::BlurAlgorithm`.
-- [ ] Wire in behind a flag; A/B against the existing engine on the
-      Skia perf bots.
+- [x] **`SkImageFilters::SpectralBlur` public API.** Subclasses
+      `SkImageFilter_Base` proper, integrates into Skia's image-filter
+      pipeline. Bounds management (3σ kernel reach), child resolution
+      to CPU bitmap via `imageAndOffset` + `SkSpecialImages::AsBitmap`,
+      runs `SkSpectralBlurRGBA8888` (per-channel SSoT operator), wraps
+      result via `FilterResult::MakeFromImage`. Reachable from
+      `SkPaint::setImageFilter(...)`. *(Commit listed below; see
+      SPECTRAL_PROGRESS.md §13.)* Four integration tests:
+      factory validation, computeFastBounds=src+3σ, draw-smears-edge
+      through SkCanvas (255→25 at σ=4), serialization round-trip.
+- [x] **SSoT refactor.** Extracted `apply_spectral_heat_kernel_a8`
+      from `SkSpectralMaskBlurA8_DCT` so the operator lives in one
+      place. Both the mask-filter blur and the new
+      `SkSpectralBlurRGBA8888` (which deinterleaves to 4 A8 planes,
+      calls the operator on each, reinterleaves) call it. Existing
+      mask-filter parity numbers byte-identical post-refactor.
+- [ ] **GPU shader path.** CPU-only in the first revision — the
+      CPU-bitmap intermediate keeps it simple but means GPU surfaces
+      pay a readback cost. Real GPU integration would need either a
+      multi-pass DCT shader (the iterative time-stepping doesn't fit
+      a single-pass shader) or a separable-Gaussian fallback for the
+      GPU and the spectral path only on CPU.
 
 ### 5. `SkMatrixConvolutionImageFilter`
 A general 2D convolution. Today: direct convolution in pixel space

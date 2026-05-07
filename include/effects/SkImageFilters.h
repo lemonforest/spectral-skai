@@ -130,6 +130,24 @@ public:
     }
 
     /**
+     *  Create a *spectral* blur image filter — Gaussian blur computed
+     *  via the lattice-Laplacian heat kernel on the eigenmode basis
+     *  (DCT). Per-axis σ supported. Channel-independent — each of the
+     *  4 channels is blurred separately. CPU-only in this revision.
+     *
+     *  This is the image-filter counterpart of the spectral path that
+     *  `SkMaskFilter::MakeBlur` uses under `SK_SPECTRAL_BLUR`.
+     *
+     *  @param sigmaX  Gaussian σ for blurring along X. Must be ≥ 0.
+     *  @param sigmaY  Gaussian σ for blurring along Y. Must be ≥ 0.
+     *  @param input   The input filter that is blurred; null = source.
+     *  @param cropRect Optional rectangle that crops the input/output.
+     */
+    static sk_sp<SkImageFilter> SpectralBlur(SkScalar sigmaX, SkScalar sigmaY,
+                                              sk_sp<SkImageFilter> input,
+                                              const CropRect& cropRect = {});
+
+    /**
      *  Create a filter that applies the color filter to the input filter results.
      *  @param cf       The color filter that transforms the input image.
      *  @param input    The input filter, or uses the source bitmap if this is null.

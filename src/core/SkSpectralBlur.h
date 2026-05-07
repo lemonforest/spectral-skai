@@ -34,6 +34,9 @@
 
 #include "include/core/SkPoint.h"
 
+#include <cstddef>
+#include <cstdint>
+
 class SkMask;
 class SkMaskBuilder;
 
@@ -52,6 +55,22 @@ SkIPoint SkSpectralMaskBlur(double sigmaW,
                             double sigmaH,
                             const SkMask& src,
                             SkMaskBuilder* dst);
+
+// True 4-channel spectral blur on packed RGBA8888 pixels.
+// Same-size in/out (no border expansion — caller pre-pads if they want
+// the diffusion to spread beyond the input bounds). Each channel is
+// blurred independently using the same lattice-Laplacian heat kernel as
+// the mask blur — the shared `apply_spectral_heat_kernel_a8` operator.
+// Channel-independent: there's no joint cross-channel coupling here.
+// (For joint similarity / edge-preserving smoothing on color images,
+// see `SkSpectralBilateralBlurRGBA8888`.)
+//
+// rowBytes is in bytes (a row of W pixels occupies 4·W bytes minimum).
+void SkSpectralBlurRGBA8888(int W, int H,
+                            const uint8_t* src, size_t srcRowBytes,
+                            uint8_t* dst,       size_t dstRowBytes,
+                            double sigmaX,
+                            double sigmaY);
 
 // Forward Euler heat-equation path. Δt = 1/4 on the 5-point lattice
 // Laplacian; passes = ⌈2 σ²⌉. Dirichlet BC.

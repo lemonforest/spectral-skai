@@ -110,6 +110,7 @@
     void SkFlattenable::PrivateInitializer::InitImageFilters() {
         SkRegisterBlendImageFilterFlattenable();
         SkRegisterBlurImageFilterFlattenable();
+        SkRegisterSpectralBlurImageFilterFlattenable();
         SkRegisterColorFilterImageFilterFlattenable();
         SkRegisterComposeImageFilterFlattenable();
         SkRegisterCropImageFilterFlattenable();

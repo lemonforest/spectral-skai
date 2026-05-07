@@ -1069,3 +1069,122 @@ exactly three" — it's "more than one, parity-tested, with the why
 recorded." The empty cells are documentation: where a backend doesn't
 exist for a primitive, the parity story is correspondingly thinner,
 and that's a known limitation.
+
+## 13. Tier 2.4 — `SkImageFilters::SpectralBlur` (full SkImageFilter)
+
+Closes Tier 2.4: a *proper* `SkImageFilter` subclass for spectral blur,
+not just a public utility function. The bilateral image filter (Tier
+9.b) chose the simpler bitmap-level `SkBilateralImage::Apply` because
+the iterative time-stepping doesn't fit Skia's modern shader-based
+`Builder::eval` pattern. Coming back to blur, we did the full subclass
+and resolved the same scope question via the **CPU-bitmap intermediate
+pattern**: get the child output's bitmap via
+`SkSpecialImages::AsBitmap`, run the primitive on it, wrap as a new
+`SkImage`, return as a `FilterResult`. Fully integrated into the
+image-filter pipeline (composes in chains, serialization works,
+bounds management is correct), CPU-only is a deliberate first-revision
+constraint.
+
+### 13.1 SSoT refactor — `apply_spectral_heat_kernel_a8`
+
+Before adding the new path, the spectral-blur math was inline inside
+`SkSpectralMaskBlurA8_DCT`. Adding an RGBA path on top of that would
+have duplicated the math. Instead, extracted the operator:
+
+```cpp
+// SSoT operator: apply the lattice Laplacian heat kernel e^{-tL} to
+// an A8 buffer in place. Pads to next-pow-2 internally for the
+// FFT-based DCT, then crops back. This is the actual *operator*;
+// everything else (mask-filter border expansion, RGBA channel
+// deinterleaving, image-filter pipeline integration) is plumbing
+// that calls this.
+void apply_spectral_heat_kernel_a8(int W, int H, uint8_t* buf,
+                                    double sigmaX, double sigmaY);
+```
+
+`SkSpectralMaskBlurA8_DCT` becomes a thin wrapper: it does mask-filter
+border expansion (3σ halo), calls the operator on the dst buffer,
+returns the border-margin SkIPoint. Test parity numbers byte-identical
+post-refactor (rect32 σ=2 max=3 mean=0.345, etc., all preserved).
+
+### 13.2 `SkSpectralBlurRGBA8888` primitive
+
+```cpp
+void SkSpectralBlurRGBA8888(int W, int H,
+                             const uint8_t* src, size_t srcRowBytes,
+                             uint8_t* dst,       size_t dstRowBytes,
+                             double sigmaX, double sigmaY);
+```
+
+Same-size in/out (no border expansion — caller pre-pads if they want).
+Deinterleaves src into 4 A8 channel planes, calls
+`apply_spectral_heat_kernel_a8` on each, reinterleaves into dst.
+Channel-independent (no joint cross-channel coupling — for joint
+similarity / edge-preserving smoothing on color images, the
+bilateral primitive is the right tool).
+
+### 13.3 `SkSpectralBlurImageFilter` subclass
+
+`src/effects/imagefilters/SkSpectralBlurImageFilter.cpp` — proper
+`SkImageFilter_Base` subclass. Mirrors `SkBlurImageFilter` structurally:
+sigma stored in `ParameterSpace<SkSize>`, `mapSigma` clamps to 128,
+`kernelBounds` outsets by 3σ, `onGetInputLayerBounds` /
+`onGetOutputLayerBounds` / `computeFastBounds` follow the same pattern.
+
+Substantive difference is the body of `onFilterImage`. Where
+`SkBlurImageFilter` calls `Builder::blur(sigma)` (which routes through
+`SkBlurEngine` and has CPU/GPU paths), we resolve the child output to
+a CPU `SkSpecialImage`, pull a bitmap via `SkSpecialImages::AsBitmap`,
+run `SkSpectralBlurRGBA8888` on the pixel data, wrap the result as an
+`SkImage`, and package via `FilterResult::MakeFromImage`. The full
+SkImageFilter machinery applies — chaining with other filters,
+flatten/deserialize, bounds calculations — but the actual pixel work
+is on a CPU bitmap. GPU surfaces pay a readback to feed this path;
+that's the scope-reduction that makes the first revision tractable.
+
+Public factory:
+
+```cpp
+static sk_sp<SkImageFilter> SkImageFilters::SpectralBlur(
+    SkScalar sigmaX, SkScalar sigmaY,
+    sk_sp<SkImageFilter> input,
+    const CropRect& cropRect = {});
+```
+
+Returns null on non-finite or negative sigma. Identity (σ_x = σ_y = 0)
+returns a non-null filter that passes through; non-zero sigmas blur.
+Wired through `SkRegisterSpectralBlurImageFilterFlattenable` in
+`SkGlobalInitialization_default.cpp` so deserialization works at runtime.
+
+### 13.4 Integration tests
+
+Four DEF_TESTs in `tests/SkSpectralBlurImageFilterTest.cpp`:
+
+| Test | Result |
+|---|---|
+| `SkSpectralBlurImageFilter_PublicAPI` | factory rejects negative / NaN; accepts 0 (identity); accepts valid |
+| `SkSpectralBlurImageFilter_FastBoundsOutsetsBySigmaTimes3` | σ_x=4, σ_y=6 on 100² rect → bounds outset (12, 18) |
+| `SkSpectralBlurImageFilter_DrawSmearsEdge` | step edge on `SkSurfaces::Raster`, identity gradient = **255**, σ=4 spectral blur gradient = **25** |
+| `SkSpectralBlurImageFilter_SerializationRoundTrip` | flatten → `SkImageFilter::Deserialize` → byte-identical render |
+
+The DrawSmearsEdge test caught a real subtle C++ initialization-order
+bug along the way: the original test returned `{std::move(dst),
+gradient_of(dst.getPixels())}` from a function. Initializer-list
+arguments evaluate left-to-right in C++17, so `std::move(dst)` ran
+first, leaving `dst.getPixels()` in an unspecified state for the
+second arg → segfault. Worth recording: this kind of bug is exactly
+what the user pointed out about SSoT and "values that fall out of the
+equation, not magic numbers" — the underlying discipline of letting
+*one* place own the computation also surfaces sequence-of-operations
+bugs that `auto stats = compute(); return {move(buf), stats};` never
+hits. Fix was reordering: compute the gradient first, move second.
+
+### 13.5 What's still open in this tier
+
+- **GPU shader path.** Big follow-on. The iterative time-stepping
+  doesn't fit a single-pass shader; would need a multi-pass DCT shader
+  or a separable-Gaussian fallback for GPU paths only.
+- **Drop shadow** falls out as soon as Skia's drop-shadow filter routes
+  blur through this rather than `SkBlurImageFilter`. Trivially possible
+  via filter composition today (caller can build a custom drop-shadow
+  by chaining `SpectralBlur` + offset + blend).
