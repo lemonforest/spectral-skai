@@ -1258,3 +1258,94 @@ The two variants are observably different in the right places — original
 visible at the centre in the regular drop shadow, only shadow tail
 visible in the drop-shadow-only variant. Both render the shadow body
 identically at the offset position.
+
+## 15. GPU shader path — investigated, deferred (`[-]`)
+
+The current `SkImageFilters::SpectralBlur` uses a CPU bitmap intermediate
+for any input, including GPU-backed ones (which incur a readback). A
+GPU-native path would route through SkSL fragment shaders. This section
+records the investigation outcome.
+
+### 15.1 The single-pass shader is trivial
+
+One Forward Euler heat-equation step is a 4-tap stencil:
+
+```glsl
+uniform shader child;
+half4 main(float2 coord) {
+    return (child.eval(coord + float2(-1, 0)) +
+            child.eval(coord + float2( 1, 0)) +
+            child.eval(coord + float2( 0,-1)) +
+            child.eval(coord + float2( 0, 1))) * 0.25;
+}
+```
+
+Wired into the image-filter pipeline as one node:
+
+```cpp
+SkRuntimeEffect::Result effect =
+    SkRuntimeEffect::MakeForShader(SkString(kHeatEquationSkSL));
+SkRuntimeEffectBuilder builder(effect.effect);
+sk_sp<SkImageFilter> onePass =
+    SkImageFilters::RuntimeShader(builder, /*sampleRadius=*/1.f,
+                                   "child", std::move(input));
+```
+
+For multi-pass blur, compose N = ⌈2σ²⌉ such nodes in a chain.
+
+### 15.2 Why we're not wiring this in
+
+The math is right, the API is right, but the *engineering economics*
+don't pay back at the σ ranges users actually need:
+
+- **σ = 4 → 32 nodes**, 32 intermediate render targets.
+  Workable but unusual; each pass is its own render pass with its own
+  texture allocation.
+- **σ = 8 → 128 nodes**, 128 RTT switches.
+  Now memory and dispatch cost dominate; the existing
+  `SkImageFilters::Blur` (separable Gaussian via `SkBlurEngine`) on
+  GPU is *substantially* faster and visually nearly identical.
+- The spectral path's value proposition — eigenmode-exact closed form,
+  complexity flat in σ — is *not* what users want at real-time GPU
+  blur sizes. They want speed, which the existing engine delivers.
+
+**Per the framework's "patch shrinks residual" discipline:** wiring in
+GPU spectral blur via the multi-pass route doesn't move the metric we
+care about. The CPU spectral path is already correct on GPU input
+(via readback), and for production GPU use the existing Gaussian is
+the right tool. *Recorded as `[-]` in `SPECTRAL_TODO.md` §2.4* — same
+disposition as Bluestein in §5.7 (engineering effort that the math
+analysis says doesn't pay back).
+
+### 15.3 If a future consumer needs this
+
+The factory would look like:
+
+```cpp
+sk_sp<SkImageFilter> SkImageFilters::SpectralBlurGPU(
+        SkScalar sigmaX, SkScalar sigmaY, sk_sp<SkImageFilter> input,
+        const CropRect& cropRect = {}) {
+    auto effect = SkRuntimeEffect::MakeForShader(SkString(kHeatEquationSkSL));
+    if (!effect.effect) return nullptr;
+    const float sigmaMax = std::max(sigmaX, sigmaY);
+    const int passes = std::max(1, (int)std::ceil(2.0 * sigmaMax * sigmaMax));
+    sk_sp<SkImageFilter> filter = std::move(input);
+    for (int i = 0; i < passes; ++i) {
+        SkRuntimeEffectBuilder builder(effect.effect);
+        filter = SkImageFilters::RuntimeShader(builder, /*sampleRadius=*/1.f,
+                                                "child", std::move(filter));
+    }
+    if (cropRect) filter = SkImageFilters::Crop(*cropRect, std::move(filter));
+    return filter;
+}
+```
+
+Open questions for that future consumer:
+- Anisotropic σ (different passes_x and passes_y) needs separable
+  variant of the shader and split chains.
+- Boundary conditions: SkSL `child.eval(coord + offset)` with sampling
+  beyond the input bounds picks up the input's tile mode. The
+  Dirichlet-zero behaviour our CPU operator uses would need explicit
+  handling (clamp coords + check + return 0).
+- Whether to fall through to existing Gaussian past some σ threshold
+  for production performance.

@@ -130,12 +130,36 @@ same DCT machinery, four channels.
       `SkSpectralBlurRGBA8888` (which deinterleaves to 4 A8 planes,
       calls the operator on each, reinterleaves) call it. Existing
       mask-filter parity numbers byte-identical post-refactor.
-- [ ] **GPU shader path.** CPU-only in the first revision — the
-      CPU-bitmap intermediate keeps it simple but means GPU surfaces
-      pay a readback cost. Real GPU integration would need either a
-      multi-pass DCT shader (the iterative time-stepping doesn't fit
-      a single-pass shader) or a separable-Gaussian fallback for the
-      GPU and the spectral path only on CPU.
+- [-] **GPU shader path.** Investigated and decided against wiring in
+      for now. The single-pass SkSL is trivial:
+      ```
+      uniform shader child;
+      half4 main(float2 coord) {
+          return (child.eval(coord + float2(-1, 0)) +
+                  child.eval(coord + float2( 1, 0)) +
+                  child.eval(coord + float2( 0,-1)) +
+                  child.eval(coord + float2( 0, 1))) * 0.25;
+      }
+      ```
+      Wired via `SkImageFilters::RuntimeShader(builder, 1.f, "child",
+      input)` for one pass, then composing N copies in a chain for
+      multi-pass blur with N = ⌈2σ²⌉. *Decided against:*
+      - σ=4 → 32 nodes, 32 intermediate textures. Workable but unusual.
+      - σ=8 → 128 nodes. Memory and dispatch cost dominate; the
+        existing separable Gaussian on GPU is faster and visually
+        close enough for real-time use.
+      - The spectral path's *value proposition* is mathematical
+        exactness (eigenmode-exact, no time-stepping tax) — properties
+        that don't show up at the σ ranges where real-time GPU blur
+        actually runs. Per "patch shrinks residual," wiring this in
+        doesn't move the metric users care about.
+
+      Documentation of the SkSL shader preserved in
+      SPECTRAL_PROGRESS.md §15 so the reference exists if a future
+      consumer needs it. Today's `SkImageFilters::SpectralBlur` works
+      on GPU surfaces via CPU readback — slower than native GPU blur
+      but correct, which is the right trade for this primitive's
+      current use cases.
 
 ### 5. `SkMatrixConvolutionImageFilter`
 A general 2D convolution. Today: direct convolution in pixel space
