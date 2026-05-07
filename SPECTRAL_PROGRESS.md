@@ -1,5 +1,30 @@
 # Spectral mask blur — progress report
 
+> **For Skia reviewers:** this notebook is the design rationale and
+> work record for the spectral effects family on the
+> `spectral-faithful` branch. It exists because the contribution is
+> larger than a typical Skia CL and the math justification doesn't fit
+> in commit messages. Reading it cold:
+>
+> - **§1** is a chronological commit summary — what landed when.
+> - **§§2–10** are the math: how the lattice-Laplacian heat kernel
+>   becomes the SSoT operator behind blur, RGBA blur, drop shadow,
+>   bilateral, and SDF.
+> - **§§11–12** are the BIP joint-similarity story, including a
+>   structural failure mode recorded honestly.
+> - **§§13–16** cover the SSoT refactor, image-filter pipeline
+>   integration, GPU shader path investigation (deferred, with full
+>   analysis), and the Varadhan SDF.
+> - **§17** has nanobench numbers paired against vanilla Skia.
+>
+> If the project decides not to carry the spectral *public* APIs, the
+> "Removal note for upstream maintainers" block at the top of each
+> public header points at the exact files to delete. The underlying
+> operators in `src/core/` can stay regardless — they're substrate
+> that any internal consumer can use without committing to a public
+> API surface. **No offense will be taken.** The framework provenance
+> is documented; the work record is here; the decision is yours.
+
 A working diary of the antikythera-maths spectral framework's port into
 Skia. Two branches off `main`:
 
@@ -8,8 +33,9 @@ Skia. Two branches off `main`:
   did not; reviewed in detail in the chat history.
 - **`spectral-faithful`** — this branch. Tier 1.1 closed; Tier 3.9
   mask-filter side closed (public + all formats); Tier 2.6 closed
-  (shader public); Tier 1.2 closed (all four mask formats).
-  Eighteen commits, summarized below.
+  (shader public); Tier 1.2 closed (all four mask formats); Tier 3.10
+  closed (heat-kernel SDF); upstream-prep closed (nanobench, GMs,
+  substrate tests, API removal notes). Twenty-three commits.
 
 ## 1. What we did
 
@@ -1668,4 +1694,83 @@ it's 2× the unsigned cost.
 listed there is the existing-8-SED chamfer comparison on real glyph
 masks — left unscheduled because there's no internal Skia consumer
 for it today. The math primitive is in place if one shows up.
+
+## 17. Nanobench numbers — vanilla vs spectral
+
+Two bench files were added under `bench/` so the Skia perf bots run
+the comparison automatically:
+
+- **`bench/SpectralImageFilterBench.cpp`** — paired
+  `SkImageFilters::Blur` vs `::SpectralBlur` and `::DropShadow` vs
+  `::SpectralDropShadow` rows on matched (W, H, σ) tuples. The bot
+  dashboard shows them adjacent without leaving the page.
+- **`bench/SpectralOperatorBench.cpp`** — `Backend::kNonRendering`
+  benches of the operators directly
+  (`SkApplySpectralHeatKernelA8`, `SkSpectralBlurRGBA8888`,
+  `SkSpectralBilateralBlurA8`, `SkSpectralDistanceFieldA8`),
+  bypassing the SkImageFilter pipeline so the intrinsic operator
+  cost is visible.
+
+### 17.1 Local Release results (single run; bot numbers will dominate)
+
+Image-filter pairings on a checkerboard input, 8888 backend:
+
+| Canvas | σ   | Vanilla   | Spectral  | Ratio  |
+|--------|-----|-----------|-----------|--------|
+| 64×64  | 2   | 143 µs    | 1.92 ms   | 13.4×  |
+| 64×64  | 4   | 168 µs    | 1.94 ms   | 11.5×  |
+| 64×64  | 8   | 218 µs    | 1.94 ms   |  8.9×  |
+| 256×256| 4   | 3.67 ms   | 32.9 ms   |  9.0×  |
+| 256×256| 16  | 4.67 ms   | 34.5 ms   |  7.4×  |
+| 256×256| 32  | 6.17 ms   | 35.7 ms   |  5.8×  |
+
+Operator-level (Backend::kNonRendering):
+
+| Operator                       | Grid    | σ  | Time     |
+|--------------------------------|---------|----|---------:|
+| ApplySpectralHeatKernelA8      | 64×64   | 2  | 444 µs   |
+| ApplySpectralHeatKernelA8      | 64×64   | 4  | 444 µs   |
+| ApplySpectralHeatKernelA8      | 64×64   | 8  | 443 µs   |
+| ApplySpectralHeatKernelA8      | 256×256 | 8  | 7.72 ms  |
+| ApplySpectralHeatKernelA8      | 256×256 | 32 | 8.24 ms  |
+| SpectralBlurRGBA8888           | 128×128 | 8  | 7.36 ms  |
+| SpectralBilateralBlurA8        | 64×64   | 2  | 633 µs   |
+| SpectralBilateralBlurA8        | 64×64   | 4  | 3.33 ms  |
+| SpectralDistanceFieldA8        | 256×256 | 6  | 8.65 ms  |
+
+### 17.2 What the numbers say
+
+**The cost-vs-σ tradeoff is real.** Vanilla Gaussian's cost grows
+roughly with σ-radius (separable convolution); the spectral DCT
+path's cost is *flat in σ at fixed grid size* (one DCT round trip
+plus a per-mode multiply). The 64×64 row: spectral is 444 µs at
+σ ∈ {2, 4, 8} — within 0.5%. The vanilla row at the same grid: 143
+µs → 168 µs → 218 µs as σ grows. Vanilla wins by 13× at σ=2; by
+σ=32 on a 256×256 canvas the gap closes to 5.8× and is still
+shrinking. The crossover would be around σ ≈ 100 — well past
+production blur ranges.
+
+**This is not a competitive blur.** The spectral path's value
+proposition is *not* throughput. It's:
+
+1. *Mathematical exactness* on the lattice Laplacian — closed-form
+   evolution of the heat kernel, no iterative-stencil discretization
+   tax.
+2. *Operator reuse* across the family — the same
+   `SkApplySpectralHeatKernelA8` operator is the engine behind
+   `SkSpectralBlurRGBA8888`, `SkSpectralBilateralBlurA8` (in the
+   Gaussian limit), `SkSpectralDistanceFieldA8`, and the noise
+   inverse transform. The bench cost of one buys five primitives.
+3. *Substrate the framework story is built on* — DCT eigenbasis,
+   Phase-9 BIP joint-similarity, lattice Laplacian as primary
+   object. Useful for further work; not load-bearing for the public
+   blur factory itself.
+
+If the right disposition is "keep the substrate, drop the public
+blur factory because the perf doesn't justify it," that's a clean
+removal path documented in the public-header notes. If "keep all of
+it as research-leaning machinery for future use," that's the math
+provenance documented across this notebook. If "decline entirely,"
+the underlying operators are still self-contained for any future
+contributor to revive.
 
