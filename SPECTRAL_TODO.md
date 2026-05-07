@@ -146,10 +146,26 @@ coefficient that drops where local gradients are large. Reformulating it
 as a graph Laplacian with state-dependent W_ij is a direct match for the
 framework's adaptive-Kuramoto language.
 
-- [ ] Define `SkAdaptiveLaplacian` with W_ij that gates on local pixel
-      similarity (range-Gaussian × spatial-Gaussian).
-- [ ] Prototype `SkBilateralImageFilter` — currently absent from Skia;
-      this would add it via the spectral substrate.
+- [x] **Skeleton landed.** `src/core/SkSpectralBilateral.{h,cpp}`
+      implements Perona-Malik anisotropic diffusion on A8 masks with a
+      Gaussian range kernel and Dirichlet BC. *(Commit `2fe97431`.)*
+- [x] **Validation tests landed.** `tests/SpectralBilateralTest.cpp`:
+      flat-region invariance (max-delta=0), Gaussian-limit operator
+      equivalence (max-abs=4 within rounding-mode budget), and edge
+      preservation (step edge: source 255 → bilateral 255 → heat 26).
+      Edge preservation is the new capability — Skia does not currently
+      expose any mask filter that produces this output. *(Documented in
+      SPECTRAL_PROGRESS.md §8.2.)*
+- [ ] **Phase-9 BIP variant** — encode pixel state through `SkPhase9BIP`
+      and use cosine-resonance `W_ij(φ) = 1 + α cos(φ_i - φ_j)` instead
+      of the Gaussian range kernel. Decision pending phase 2 numbers.
+- [ ] **`SkBilateralMaskFilter` public API.** Wrap
+      `SkSpectralBilateralBlurA8` behind an `SkMaskFilter` so it's
+      reachable from `SkPaint::setMaskFilter(...)` and from public
+      drawing code. Color formats (ARGB32 / LCD16 / BW) follow.
+- [ ] **`SkBilateralImageFilter`** — image-filter equivalent for use
+      via `SkImageFilters` and the GPU pipeline. Larger surface; defer
+      until the mask-filter path proves out.
 
 ### 10. Distance fields (`SkDistanceFieldGen`)
 SDF is not directly a heat-kernel operation, but the eikonal equation

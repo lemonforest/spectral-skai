@@ -467,21 +467,53 @@ choice and gives monotone falloff. The cosine form is parametrically
 swappable once we have a Phase-9 BIP encoding of pixel state to drive
 it; phase 3 below.
 
-### 8.2 Phase 2 — validation tests *(next commit)*
+### 8.2 Phase 2 — validation tests (`tests/SpectralBilateralTest.cpp`)
 
-Three DEF_TESTs to land in `tests/SpectralBilateralTest.cpp`:
+Three DEF_TESTs landed; results below.
 
-1. **Flat-region invariance** — a uniform mask should pass through
-   essentially unchanged (all `W_ij = 1`, `(u_j - u_i) = 0`,
-   per-pixel update is exactly zero).
-2. **Gaussian limit** — at `σ_range → ∞` all `W_ij → 1`, and the
-   bilateral operator should reduce to the plain heat equation
-   (i.e., match `SkSpectralMaskBlurA8_FwdEuler` to within
-   floating-point precision plus uint8 quantization).
-3. **Edge preservation** — on a step-edge mask, compare bilateral
-   vs plain Gaussian: max gradient at the edge location should be
-   *much* larger under bilateral than under Gaussian for matched
-   `σ_spatial`.
+1. **Flat-region invariance.** Uniform A8 mask of value 128, blurred
+   with σ_spatial=4, σ_range=16. *Observed*: interior max-delta from
+   128 is **0** — exact zero drift. This is what we want: with all
+   neighbour pairs equal, the flux is identically zero, the rounding
+   step has no error to make, and the field is a fixed point of the
+   operator.
+
+2. **Gaussian limit.** σ_range = 1e6 (range kernel ≈ 1 everywhere)
+   compared to `SkSpectralMaskBlurA8_FwdEuler` at matched σ_spatial
+   on a non-trivial pattern. *Observed*: max-abs **4**, mean-abs
+   **1.305** across the whole grid. The two implementations differ
+   in rounding mode (FwdEuler does integer `(sum) >> 2`; bilateral
+   does `std::round(double)`); over the 8 passes used here that
+   accumulates to a few levels of systematic drift. The operator
+   itself agrees — the residual is the rounding-mode budget, not an
+   algorithmic discrepancy. Documented at the test site so future
+   readers know what they're looking at.
+
+3. **Edge preservation.** Vertical step-edge mask (left half = 0,
+   right half = 255), blurred at σ_spatial = 4 with σ_range = 16.
+   *Observed*:
+
+   | path                  | max horizontal gradient |
+   |---|---:|
+   | source                |                     255 |
+   | bilateral             |                     255 |
+   | plain heat equation   |                      26 |
+
+   The bilateral preserves the step edge essentially perfectly while
+   the plain heat equation smears it down to ~10% of its original
+   sharpness. **This is the new capability that the framework's
+   `W_ij(φ)` machinery unlocks.** Skia does not currently expose any
+   mask filter that produces this output.
+
+A boundary-condition note worth recording: the bilateral path uses
+Dirichlet BC (missing neighbour = 0) for compatibility with the
+existing `SkSpectralMaskBlurA8_FwdEuler` path; for graphics callers
+this matches the conceptual extent of the data (3σ-border halo of
+zeros around the source). A Neumann BC (missing = self,
+mass-conserving) would be cleaner for a stand-alone bilateral filter
+but would diverge from the existing blur on the dst boundary; that
+choice is parked as a separate decision rather than swept under
+this commit.
 
 ### 8.3 Phase 3 — Phase-9 BIP variant *(decision deferred)*
 

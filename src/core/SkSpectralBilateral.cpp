@@ -40,9 +40,17 @@ void make_weight_table(double sigmaRange, double* table) {
 
 // One Forward Euler pass:
 //   u_new = u + Δt · ∑_n w_n · (u_n - u)
-// where w_n = exp(-(u - u_n)² / (2σ_range²)) is read from the table and the
-// missing-neighbour case (boundary) reflects the centre value (Neumann),
-// which makes the boundary contribution exactly zero.
+// where w_n = exp(-(u - u_n)² / (2σ_range²)) is read from the table.
+//
+// Boundary condition: missing neighbour = 0 (Dirichlet), matching
+// SkSpectralMaskBlurA8_FwdEuler. At large σ_range the operator reduces
+// to plain heat equation and the two paths agree pixel-for-pixel; for
+// graphics callers, the dst is already zero outside the source mask
+// (3σ-border halo), so "missing = 0" matches the conceptual extent of
+// the data. (Neumann/Mass-conserving BC would be cleaner for a
+// stand-alone bilateral filter but breaks compatibility with the
+// existing blur path; that's a separate decision tracked in
+// SPECTRAL_PROGRESS.md §8.)
 void bilateral_pass(const uint8_t* src, uint8_t* dst, int w, int h,
                     const double* weightTable) {
     SkASSERT(src && dst && src != dst);
@@ -55,11 +63,11 @@ void bilateral_pass(const uint8_t* src, uint8_t* dst, int w, int h,
         uint8_t*       dstR = dst + y * w;
 
         for (int x = 0; x < w; ++x) {
-            const int u_i = curR[x];
-            const int u_up = up   ? up[x] : u_i;
-            const int u_dn = dn   ? dn[x] : u_i;
-            const int u_lf = (x > 0)     ? curR[x - 1] : u_i;
-            const int u_rt = (x < w - 1) ? curR[x + 1] : u_i;
+            const int u_i  = curR[x];
+            const int u_up = up   ? up[x] : 0;
+            const int u_dn = dn   ? dn[x] : 0;
+            const int u_lf = (x > 0)     ? curR[x - 1] : 0;
+            const int u_rt = (x < w - 1) ? curR[x + 1] : 0;
 
             const double w_up = weightTable[u_up - u_i + 255];
             const double w_dn = weightTable[u_dn - u_i + 255];

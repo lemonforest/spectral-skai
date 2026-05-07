@@ -25,6 +25,7 @@ tests_sources = [
   "$_tests/BlitMaskClip.cpp",
   "$_tests/BlurTest.cpp",
   "$_tests/LatticeDCTTest.cpp",
+  "$_tests/SpectralBilateralTest.cpp",
   "$_tests/SpectralBlurParityTest.cpp",
   "$_tests/SpectralErrorModeTest.cpp",
   "$_tests/CPUBackendTest.cpp",
