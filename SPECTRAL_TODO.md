@@ -289,16 +289,32 @@ framework's adaptive-Kuramoto language.
       - [-] **Phase 2: Phase-9 BIP variant.** Implemented and measured:
             *the BIP joint-similarity smears the colour edge (red-step
             255→26) where the Gaussian variant preserves it perfectly
-            (255→255).* The (2^24+1, 2^16+1) roll constants happen to
-            map byte differences of 255 onto phase shifts that land in
-            the acute region of the cycle, so AcuteCount stays high
-            and weights don't drop. Different multipliers might fix
-            it, but the Gaussian already has zero residual to shrink
-            on this metric. Per "patch shrinks residual": *tested and
-            rejected for this domain*. Implementation kept in source
-            (`SkSpectralBilateralBlurRGBA8888_BIP`) as substrate for
-            future work and as a record of the investigation. Details
-            in SPECTRAL_PROGRESS.md §11.2.
+            (255→255).*
+
+            **Original diagnosis (now superseded):** the (2^24+1, 2^16+1)
+            roll constants happen to map byte differences of 255 onto
+            phase shifts that land in the acute region of the cycle,
+            so AcuteCount stays high and weights don't drop.
+
+            **Updated finding (SPECTRAL_PROGRESS §11.2 retry):** a
+            constants-tuning sweep adopted strictly better single-channel
+            constants `(P, Q) = (2^14+1, 2^23+1)` — clean monotone
+            falloff from 32 → 0 with no acute wraparound — but the
+            joint-RGBA bilateral failure is *structural*: with the
+            additive `SkPhase9Bind` and shared (P, Q) across channels,
+            `Δresidue[i] = (ΔR + ΔG + ΔB + ΔA) · (P · i + Q)`. A
+            red↔blue swap (ΔR=-255, ΔB=+255) gives Δ_total = 0 and the
+            encoder declares the pixels identical. Fixing this requires
+            a non-additive bind, per-channel sub-vectors, or
+            hash-projected random binding — substantial rewrites of
+            the encoding primitive. Out of scope for the constants
+            retry; recorded as future work. Diagnostic test
+            `Phase9BIP_CrossChannelCancellation` keeps the structural
+            finding visible in CI logs.
+
+            Single-channel BIP IS now correct (and is what the
+            coordinate-atom and alpha-only consumers use). Joint-RGBA
+            BIP bilateral remains `[-]` for the structural reason.
       - [x] **Phase 3: `SkBilateralImage::Apply` public API.** Bitmap-
             level public function in `include/effects/SkBilateralImage.h`.
             Reads source SkImage pixels into a CPU buffer, runs the

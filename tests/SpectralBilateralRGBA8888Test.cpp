@@ -160,16 +160,25 @@ DEF_TEST(SpectralBilateralRGBA_BIP_FlatRegion, reporter) {
 DEF_TEST(SpectralBilateralRGBA_BIP_VsGaussianOnEdge, reporter) {
     // Diagnostic: compare BIP and Gaussian bilateral on the same red/blue
     // colour edge. The Gaussian variant pegs the edge at 255 (perfect
-    // preservation). The BIP variant SMEARS the edge with the current
-    // roll constants — kSkPhase9ByteRollP=2^24+1 produces phase shifts
-    // for byte differences of 255 that happen to land in the "acute"
-    // region of the cycle, so AcuteCount stays high and weights don't
-    // drop at the seam. Different multipliers might fix this but would
-    // require a full empirical tuning pass; the Gaussian variant
-    // already has zero residual to shrink (255→255 perfect), so per the
-    // framework's "patch shrinks residual" discipline, BIP is recorded
-    // as `[-]` — tested and rejected for this domain. Result captured
-    // here as a regression check on the empirical measurement.
+    // preservation). The BIP variant SMEARS the edge — the result here
+    // is unchanged by the §11.2-retry constants update because the
+    // failure is *structural*, not constants-tuning:
+    //
+    //   With shared (P, Q) across all four channel atoms and the
+    //   additive `SkPhase9Bind`, the encoded delta between two pixels
+    //   collapses to (ΔR + ΔG + ΔB + ΔA) · (P·i + Q). For a red↔blue
+    //   swap (ΔR = −255, ΔB = +255) this sum is exactly zero, so the
+    //   encoder sees the two pixels as identical and AcuteCount =
+    //   D = 32 → bilateral weight = 1 → edge smears.
+    //
+    // Constants tuning fixed the *single-channel* falloff (clean step
+    // from 32 → 0, no acute wraparound at Δ=255) but cannot fix this
+    // additive cancellation. See SPECTRAL_PROGRESS §11.2 retry and the
+    // `Phase9BIP_CrossChannelCancellation` diagnostic test. Per the
+    // framework's "patch shrinks residual" discipline: joint-RGBA BIP
+    // bilateral is recorded as `[-]` (rejected for this domain) —
+    // *not* because tuning didn't pay back, but because the structural
+    // limit puts a real fix outside the constants-tuning scope.
     constexpr int W = 64, H = 16;
     skia_private::AutoTMalloc<uint8_t> src(W * H * 4);
     skia_private::AutoTMalloc<uint8_t> dstGauss(W * H * 4);

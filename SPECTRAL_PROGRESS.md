@@ -963,6 +963,109 @@ information. The encoder remains useful as documentation and as
 substrate for future work where the smooth-vs-sharp transition shape
 might matter (e.g., dithering or texture synthesis).
 
+#### 11.2.retry — characterization sweep + structural finding
+
+A follow-up sweep was conducted to revisit the constants choice
+(committed in tier-3.10 follow-on). Code in
+`tests/Phase9BIPRollSweepTest.cpp`. Two findings:
+
+**Finding A — single-channel falloff is fixable, and the new
+constants are strictly better.**
+
+The original `(P, Q) = (2^24+1, 2^16+1)` produces a *flat* AcuteCount
+floor of 16 (= D/2, the random-noise baseline) for every Δ ∈ [8, 247],
+then *recovers* to AcuteCount = 32 at Δ = 254-255 because the linear
+roll wraps the cycle and lands back in the acute zone:
+
+```
+[bip-roll-detail current] P=16777217 Q=65537  AcuteCount(Δ):
+    Δ=  0 → 32   Δ= 64 → 16   Δ=128 → 16   Δ=192 → 16   Δ=255 → 32
+```
+
+Theoretical analysis: the single-residue rotation per byte is
+Δ · (P · i + Q) mod 2^32. For monotone falloff with Δ=255 landing
+near the cycle antipode, we need 255 · Q ≈ 2^31, so Q ≈ 2^31/255 ≈
+8.4 M. For high-index residues to *also* avoid wrapping past the
+upper acute boundary at 0.75 · 2^32, we need 255 · (P · 31 + Q) <
+3 · 2^30, so P · 31 < 4.2 M (with Q ≈ 2^23), i.e., P < 135 K.
+
+The candidate `(P, Q) = (2^14+1, 2^23+1) = (16385, 8388609)` fits
+the bounds with margin. Result:
+
+```
+[bip-roll-detail Q=2^23+1,P=2^14+1] AcuteCount(Δ):
+    Δ=  0 → 32   Δ= 64 → 32   Δ=128 →  0   Δ=192 →  0   Δ=255 →  0
+```
+
+Clean step from full-acute (AcuteCount = D = 32) to fully-obtuse
+(AcuteCount = 0) at the natural Δ=128 boundary, with no recovery.
+**Adopted as the new production constants** in `SkPhase9BIP.h` —
+this is a strict improvement for any single-channel BIP consumer
+(coordinate atoms, alpha-only encoding, etc).
+
+**Finding B — joint-RGBA bilateral is NOT fixable by tuning
+constants. The cancellation is structural.**
+
+The same sweep diagnostic on cross-channel deltas reveals:
+
+```
+[bip-cross-channel Q=2^23+1,P=2^14+1] AcuteCount:
+  red↔blue=32  red↔green=32  red↔(64,64,64)=32
+```
+
+— the encoder declares red and blue *identical*. Why: because
+`SkPhase9Bind` is additive and every channel uses the same (P, Q),
+
+```
+encoded(R,G,B,A) = atom_R + atom_G + atom_B + atom_A
+                = (seed_R + R · roll[i]) + (seed_G + G · roll[i]) + …
+```
+
+so the residue *delta* between two pixels is
+
+```
+Δresidue[i] = (ΔR + ΔG + ΔB + ΔA) · (P · i + Q),
+```
+
+— the seeds cancel (they're the same in both operands), and the
+*total* channel delta is what survives. A red↔blue swap has
+ΔR = -255, ΔB = +255 → Δ_total = 0 → encoded values *identical* →
+AcuteCount = D. This is *exactly* the bilateral failure mode (red
+edge smeared to 26 instead of preserved at 255).
+
+Tested fixes that *don't* work within constants tuning:
+
+- **Per-channel (P_X, Q_X)** with each Q_X near 2^23 → individually
+  monotone but |Q_X − Q_Y| << 2^23, so cross-channel swap deltas
+  are tiny → still acute → still smears edges.
+- **Channel-index offset** `residue[i] += V_X · (P · (i + c_X) + Q)`
+  → contribution factors as `(ΔR+ΔG+ΔB+ΔA) · (P·i+Q) + P · Σ ΔX · c_X`,
+  i-independent fixup term. To land 255 · P · (c_B − c_R) near
+  antipode would need (c_B − c_R) ≈ 514 — far beyond the natural
+  small-integer offset semantics.
+
+The structural fix would require:
+
+1. A *non-additive* binding operator (e.g., per-element rotation
+   keyed by atom seed — preserves channel identity through the bind).
+2. Or per-channel sub-vectors instead of one shared 32-residue space.
+3. Or hash-projected random binding (ΔR cannot cancel ΔB because
+   their projections are independent random vectors).
+
+All three are substantial rewrites of the encoding primitive itself,
+not constants tweaks. Out of scope for the current Skia integration.
+
+**Updated disposition.** Single-channel BIP is now *strictly
+correct* (monotone, no wraparound) — adopt and use. Joint-RGBA
+bilateral via additive-bind BIP remains `[-]` for a structural
+reason recorded here, *not* for "constants tuning didn't pay back."
+The colour-edge regression result stays at `bip=26` because the
+fundamental cancellation is unaffected by constant choice.
+
+The diagnostic test `Phase9BIP_CrossChannelCancellation` makes the
+cancellation visible in CI logs so the structural finding doesn't
+get lost.
+
 ### 11.3 Phase 3 — public `SkBilateralImage::Apply` API
 
 Landed in this commit. After working through the `SkImageFilter`
