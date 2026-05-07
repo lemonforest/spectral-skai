@@ -6,7 +6,7 @@
  *
  * Spectral blur image filter — Gaussian blur computed via the
  * lattice-Laplacian heat kernel on the eigenmode (DCT) basis. The
- * mathematical engine is `apply_spectral_heat_kernel_a8` from
+ * mathematical engine is `SkApplySpectralHeatKernelA8` from
  * `SkSpectralBlur.cpp`, called per-channel by `SkSpectralBlurRGBA8888`.
  * This file is the SkImageFilter pipeline integration: bounds
  * management, child resolution, CPU-bitmap intermediate, FilterResult

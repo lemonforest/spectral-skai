@@ -124,12 +124,16 @@ same DCT machinery, four channels.
       SPECTRAL_PROGRESS.md §13.)* Four integration tests:
       factory validation, computeFastBounds=src+3σ, draw-smears-edge
       through SkCanvas (255→25 at σ=4), serialization round-trip.
-- [x] **SSoT refactor.** Extracted `apply_spectral_heat_kernel_a8`
-      from `SkSpectralMaskBlurA8_DCT` so the operator lives in one
-      place. Both the mask-filter blur and the new
+- [x] **SSoT refactor.** Extracted `SkApplySpectralHeatKernelA8`
+      (originally landed as the file-static
+      `apply_spectral_heat_kernel_a8`; promoted to a public TU-level
+      symbol in §16 so the new `SkSpectralDistanceField` can call it
+      directly) from `SkSpectralMaskBlurA8_DCT` so the operator lives
+      in one place. The mask-filter blur, the
       `SkSpectralBlurRGBA8888` (which deinterleaves to 4 A8 planes,
-      calls the operator on each, reinterleaves) call it. Existing
-      mask-filter parity numbers byte-identical post-refactor.
+      calls the operator on each, reinterleaves), and the heat-kernel
+      SDF all call it. Existing mask-filter parity numbers
+      byte-identical post-refactor.
 - [-] **GPU shader path.** Investigated and decided against wiring in
       for now. The single-pass SkSL is trivial:
       ```
@@ -324,9 +328,23 @@ SDF is not directly a heat-kernel operation, but the eikonal equation
 maps to a heat-kernel limit at small viscosity). Less faithful than
 the heat-equation primitives above; experimental.
 
-- [ ] Read up on Belkin & Niyogi heat-kernel-based distance estimation.
-- [ ] Prototype SDF via `SkApplyLatticeHeatKernel` at very small σ followed
-      by `-σ² · log(blur)`. Compare against the existing 8-SED chamfer.
+- [-] Belkin & Niyogi heat-kernel distance estimation literature review —
+      converged on Varadhan's classical asymptotic (which Belkin & Niyogi
+      build on for graphs). For our 2D-lattice setting Varadhan is the
+      direct, framework-faithful instantiation.
+- [x] Prototype SDF via `SkApplyLatticeHeatKernel` at small σ followed by
+      `d(x) ≈ √(-2σ²·log u(x,t))`. *Done.* New primitives in
+      `src/core/SkSpectralDistanceField.{h,cpp}` (unsigned + signed
+      variants, both reuse the SSoT `SkApplySpectralHeatKernelA8`
+      operator). Tests in `tests/SpectralDistanceFieldTest.cpp`
+      verify sign correctness, monotonic radial growth, asymptotic
+      agreement at d ≥ 2σ within 1.5σ tolerance, and far-field
+      sentinel clamping. Documented bias profile vs analytical
+      half-plane in `SPECTRAL_PROGRESS.md` §16.
+- [ ] Comparison vs existing 8-SED chamfer (`SkDistanceFieldGen`) on real
+      glyph masks — left for the consumer side, since the spectral SDF
+      isn't presently routed through the public SDF text-rendering
+      pipeline.
 
 ### 11. Heat-kernel signature for shape descriptors
 Sun-Ovsjanikov-Guibas (2009): the diagonal of the heat kernel

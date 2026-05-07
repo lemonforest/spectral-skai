@@ -211,22 +211,21 @@ SkIPoint SkSpectralMaskBlurA8_FwdEuler(double sigmaW,
     return {p.borderW, p.borderH};
 }
 
-namespace {
-
 // SSoT operator: apply the lattice Laplacian heat kernel e^{-tL} to an
 // A8 buffer in place. Pads to next-pow-2 internally for the FFT-based
 // DCT, then crops back to the original (W × H) dimensions on the way
 // out. This is the actual *operator*; everything else (mask-filter
 // border expansion, RGBA channel deinterleaving, image-filter pipeline
-// integration) is plumbing that calls this.
+// integration, distance-field heat-kernel evolution) is plumbing that
+// calls this.
 //
 // The pad-to-pow2 approach changes the operator slightly (Neumann
 // reflections occur at the padded boundary, not the natural one) but
 // for callers using a 3σ halo around their content the difference is
 // numerically tiny and bounded by the parity test in
 // SpectralBlurParityTest.
-void apply_spectral_heat_kernel_a8(int W, int H, uint8_t* buf,
-                                    double sigmaX, double sigmaY) {
+void SkApplySpectralHeatKernelA8(int W, int H, uint8_t* buf,
+                                  double sigmaX, double sigmaY) {
     SkASSERT(buf != nullptr);
     SkASSERT(W > 0 && H > 0);
 
@@ -261,8 +260,6 @@ void apply_spectral_heat_kernel_a8(int W, int H, uint8_t* buf,
     }
 }
 
-}  // namespace
-
 SkIPoint SkSpectralMaskBlurA8_DCT(double sigmaW,
                                   double sigmaH,
                                   const SkMask& src,
@@ -278,8 +275,8 @@ SkIPoint SkSpectralMaskBlurA8_DCT(double sigmaW,
 
     // Mask-filter shape: dst already has src blitted into its centre with
     // a 3σ halo of zeros. Apply the operator in place on the dst buffer.
-    apply_spectral_heat_kernel_a8(p.dstW, p.dstH, dst->image(),
-                                   sigmaW, sigmaH);
+    SkApplySpectralHeatKernelA8(p.dstW, p.dstH, dst->image(),
+                                 sigmaW, sigmaH);
     return {p.borderW, p.borderH};
 }
 
@@ -348,10 +345,10 @@ void SkSpectralBlurRGBA8888(int W, int H,
     }
 
     // Apply the SSoT operator to each channel in place.
-    apply_spectral_heat_kernel_a8(W, H, r.get(), sigmaX, sigmaY);
-    apply_spectral_heat_kernel_a8(W, H, g.get(), sigmaX, sigmaY);
-    apply_spectral_heat_kernel_a8(W, H, b.get(), sigmaX, sigmaY);
-    apply_spectral_heat_kernel_a8(W, H, a.get(), sigmaX, sigmaY);
+    SkApplySpectralHeatKernelA8(W, H, r.get(), sigmaX, sigmaY);
+    SkApplySpectralHeatKernelA8(W, H, g.get(), sigmaX, sigmaY);
+    SkApplySpectralHeatKernelA8(W, H, b.get(), sigmaX, sigmaY);
+    SkApplySpectralHeatKernelA8(W, H, a.get(), sigmaX, sigmaY);
 
     // Reinterleave.
     for (int y = 0; y < H; ++y) {

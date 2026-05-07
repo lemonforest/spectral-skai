@@ -34,6 +34,7 @@ tests_sources = [
   "$_tests/SpectralBilateralRGBA8888Test.cpp",
   "$_tests/SpectralBilateralTest.cpp",
   "$_tests/SpectralBlurParityTest.cpp",
+  "$_tests/SpectralDistanceFieldTest.cpp",
   "$_tests/SpectralErrorModeTest.cpp",
   "$_tests/SpectralFormatCoverageTest.cpp",
   "$_tests/SpectralNoiseTest.cpp",

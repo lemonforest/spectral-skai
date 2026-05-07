@@ -60,7 +60,7 @@ SkIPoint SkSpectralMaskBlur(double sigmaW,
 // Same-size in/out (no border expansion — caller pre-pads if they want
 // the diffusion to spread beyond the input bounds). Each channel is
 // blurred independently using the same lattice-Laplacian heat kernel as
-// the mask blur — the shared `apply_spectral_heat_kernel_a8` operator.
+// the mask blur — the shared `SkApplySpectralHeatKernelA8` operator.
 // Channel-independent: there's no joint cross-channel coupling here.
 // (For joint similarity / edge-preserving smoothing on color images,
 // see `SkSpectralBilateralBlurRGBA8888`.)
@@ -71,6 +71,23 @@ void SkSpectralBlurRGBA8888(int W, int H,
                             uint8_t* dst,       size_t dstRowBytes,
                             double sigmaX,
                             double sigmaY);
+
+// Apply the lattice-Laplacian heat kernel e^{-tL} (with t = σ²/2) to an
+// A8 buffer in place. The operator: pad to next pow-2 internally for the
+// FFT-based DCT, lift uint8 → double, DCT-II → multiply by per-mode
+// transfer exp(-(σ²/2)·λ_{k,l}) → DCT-III, clamp back to uint8.
+//
+// This is the SSoT operator for spectral heat-equation evolution. Other
+// primitives that need it (mask blur, RGBA blur, distance field) call
+// this directly rather than reimplementing the math.
+//
+// The pad-to-pow-2 introduces a small numerical drift vs the unpadded
+// natural-grid Laplacian (Neumann reflections occur at the padded
+// boundary, not the natural one) — for callers using a 3σ halo around
+// their content the difference is bounded by the parity test in
+// SpectralBlurParityTest.
+void SkApplySpectralHeatKernelA8(int W, int H, uint8_t* buf,
+                                  double sigmaX, double sigmaY);
 
 // Forward Euler heat-equation path. Δt = 1/4 on the 5-point lattice
 // Laplacian; passes = ⌈2 σ²⌉. Dirichlet BC.
