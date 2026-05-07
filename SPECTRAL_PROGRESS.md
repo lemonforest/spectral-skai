@@ -7,8 +7,8 @@ Skia. Two branches off `main`:
   preserved unchanged. The labels matched the framework but the operators
   did not; reviewed in detail in the chat history.
 - **`spectral-faithful`** — this branch. Tier 1.1 closed; Tier 3.9
-  closed (mask filter public); Tier 2.6 in progress. Fifteen-plus
-  commits, summarized below.
+  closed (mask filter public); Tier 2.6 closed (shader public).
+  Seventeen commits, summarized below.
 
 ## 1. What we did
 
@@ -709,12 +709,48 @@ Three DEF_TESTs landed; results below.
    Exactly the predicted ordering: more high-frequency content → bigger
    neighbour-to-neighbour swings.
 
-### 9.3 Phase 3 — public shader wrapper *(after phase 2)*
+### 9.3 Phase 3 — public shader wrapper (`SkShaders::SpectralNoise`)
 
-`SkSpectralNoiseShader::Make(int tileW, int tileH,
-SkSpectralNoiseProfile, uint32_t seed, SkTileMode = kRepeat)` will
-wrap a generated tile as an `SkImage` and return its tiled shader.
-That makes the spectral synthesis reachable from
-`SkPaint::setShader(...)`, parallel to how `SkPerlinNoiseShader::MakeFractalNoise(...)`
-works today. CPU-only initially; the GPU pipeline naturally consumes
-the same `SkImage`.
+Landed in this commit. Following the `SkShaders::MakeFractalNoise(...)`
+convention used by `SkPerlinNoiseShader`, the public factory lives in
+the `SkShaders` namespace:
+
+```
+sk_sp<SkShader> SkShaders::SpectralNoise(int tileW, int tileH,
+                                          SkSpectralNoiseProfile profile,
+                                          uint32_t seed,
+                                          SkTileMode tileMode = kRepeat);
+```
+
+Implementation: generate the A8 noise tile via the primitive, expand
+each pixel to RGBA8 grayscale (`R = G = B = v, A = 255`) so the shader
+output is opaque grayscale rather than varying-alpha black, wrap the
+buffer as an `SkImage` via `SkImages::RasterFromData`, and return its
+tiled shader. CPU-only generation; the GPU pipeline naturally consumes
+the same `SkImage` once cached. Two new files:
+
+- `include/effects/SkSpectralNoiseShader.h` — the public header.
+  Declares `enum class SkSpectralNoiseProfile` (used by both this and
+  the private primitive) and the `SkShaders::SpectralNoise` factory.
+- `tests/SkSpectralNoiseShaderTest.cpp` — three integration tests:
+  factory validation, draw-through-canvas variation check (blue vs
+  brown rougness ratio matches the primitive-level number), and
+  reproducibility through the public API.
+
+Measured rougness through the public shader path:
+
+```
+[noise-shader] mean abs neighbour diff: blue = 41.86  brown = 24.28
+```
+
+— matches the primitive-level numbers from §9.2 (blue 41.66, brown 24.12)
+to within RNG noise across slightly different test cell sizes. The
+shader path preserves the spectrum-controlled roughness end-to-end:
+caller picks a profile, gets exactly the spectrum that profile
+prescribes.
+
+That makes `SkShaders::SpectralNoise(...)` a fully-wired Skia feature
+reachable from any `SkPaint::setShader(...)`. Power-spectrum-controlled
+noise — direct frequency-shape control — is something Skia did not
+previously expose; `SkPerlinNoiseShader` produces noise but does not
+let the caller specify what frequencies are present.

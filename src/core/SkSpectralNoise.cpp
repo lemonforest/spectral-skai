@@ -9,12 +9,21 @@
 
 #include "src/core/SkSpectralNoise.h"
 
+#include "include/core/SkData.h"
+#include "include/core/SkImage.h"
+#include "include/core/SkImageInfo.h"
+#include "include/core/SkRefCnt.h"
+#include "include/core/SkSamplingOptions.h"
+#include "include/core/SkShader.h"
+#include "include/core/SkTileMode.h"
 #include "include/core/SkTypes.h"
+#include "include/effects/SkSpectralNoiseShader.h"
 #include "include/private/base/SkTemplates.h"
 #include "src/core/SkLatticeDCT.h"
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 
 namespace {
 
@@ -109,3 +118,45 @@ void SkSpectralNoiseGenerateA8(int W, int H,
 
     normalize_to_uint8(spatial.get(), out, static_cast<int>(N));
 }
+
+namespace SkShaders {
+
+sk_sp<SkShader> SpectralNoise(int tileW, int tileH,
+                              SkSpectralNoiseProfile profile,
+                              uint32_t seed,
+                              SkTileMode tileMode) {
+    if (tileW <= 0 || tileH <= 0) {
+        return nullptr;
+    }
+
+    // Generate the A8 noise tile, then expand to RGBA8 grayscale
+    // (R = G = B = v, A = 255) so the shader's output is opaque grayscale.
+    // RGBA8 backing also matches what most consumers expect from a noise
+    // shader and removes any kAlpha_8 sampling surprise.
+    const size_t pixels = static_cast<size_t>(tileW) * static_cast<size_t>(tileH);
+    skia_private::AutoTMalloc<uint8_t> a8(pixels);
+    SkSpectralNoiseGenerateA8(tileW, tileH, profile, seed, a8.get());
+
+    sk_sp<SkData> rgba = SkData::MakeUninitialized(pixels * 4);
+    uint8_t* out = static_cast<uint8_t*>(rgba->writable_data());
+    for (size_t i = 0; i < pixels; ++i) {
+        const uint8_t v = a8[i];
+        out[i * 4 + 0] = v;
+        out[i * 4 + 1] = v;
+        out[i * 4 + 2] = v;
+        out[i * 4 + 3] = 255;
+    }
+
+    SkImageInfo info = SkImageInfo::Make(tileW, tileH,
+                                          kRGBA_8888_SkColorType,
+                                          kOpaque_SkAlphaType);
+    sk_sp<SkImage> image = SkImages::RasterFromData(info, std::move(rgba),
+                                                     static_cast<size_t>(tileW) * 4);
+    if (!image) {
+        return nullptr;
+    }
+    return image->makeShader(tileMode, tileMode, SkSamplingOptions(),
+                              /*localMatrix=*/nullptr);
+}
+
+}  // namespace SkShaders

@@ -114,9 +114,29 @@ would let users specify directly the noise's power-spectrum shape (1/f,
 pink, blue, anisotropic) — which the framework's eigenmode language
 makes natural.
 
-- [ ] Prototype `SkSpectralNoiseShader` that synthesizes via DCT eigenmodes
-      with prescribed amplitude/phase per (k, l).
-- [ ] Compare: visual quality, performance, parameter ergonomics.
+- [x] **Primitive landed.** `src/core/SkSpectralNoise.{h,cpp}` —
+      `SkSpectralNoiseGenerateA8(W, H, profile, seed, out)`. Four
+      profiles: White, Pink (1/√λ), Brown (1/λ), Blue (√λ).
+      *(Commit `cf1f5a8a`.)*
+- [x] **Validation tests landed.** `tests/SpectralNoiseTest.cpp` —
+      reproducibility, spectrum sanity (per-band energy matches P(λ)),
+      visible-roughness ordering. *(Commit `9beaa198`.)*
+- [x] **Public shader API landed.** `SkShaders::SpectralNoise(...)`
+      in `include/effects/SkSpectralNoiseShader.h`. Reachable from any
+      `SkPaint::setShader(...)`. *(See SPECTRAL_PROGRESS.md §9.3.)*
+- [ ] **Anisotropic / band-pass profiles** — caller-supplied P(λ_x, λ_y)
+      function. Lets users specify directional or band-limited noise
+      directly (e.g., low-pass at a specific cutoff). The substrate
+      already supports this; just needs the public API surface.
+- [ ] **Compare visual quality vs `SkPerlinNoiseShader`** with side-by-
+      side GMs. Different spectra so they won't match exactly, but the
+      goal is to confirm spectral synthesis produces equally usable
+      noise textures and to document the parameter mapping.
+- [ ] **Performance characterization.** Spectral synthesis costs
+      O(WH log(WH)) per tile; Perlin's procedural cost is O(WH · numOctaves)
+      per tile. For typical tile sizes (256², numOctaves=4-6) the
+      crossover lives around DCT≈Perlin; document the σ regimes where
+      each wins.
 
 ### 7. Drop shadow / inner shadow (`SkDropShadowImageFilter`)
 Drop shadow = blur ∘ offset ∘ alpha-extract ∘ tint-and-composite. The
