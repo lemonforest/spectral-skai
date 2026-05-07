@@ -23,11 +23,16 @@
 
 #include "include/core/SkAlphaType.h"
 #include "include/core/SkBitmap.h"
+#include "include/core/SkBlendMode.h"
+#include "include/core/SkColor.h"
+#include "include/core/SkColorFilter.h"
+#include "include/core/SkColorSpace.h"
 #include "include/core/SkColorType.h"
 #include "include/core/SkFlattenable.h"
 #include "include/core/SkImage.h"
 #include "include/core/SkImageFilter.h"
 #include "include/core/SkImageInfo.h"
+#include "include/core/SkMatrix.h"
 #include "include/core/SkPixmap.h"
 #include "include/core/SkPoint.h"
 #include "include/core/SkRect.h"
@@ -256,4 +261,80 @@ SkRect SkSpectralBlurImageFilter::computeFastBounds(const SkRect& src) const {
     bounds.outset(SkSize(fSigma).width()  * 3,
                   SkSize(fSigma).height() * 3);
     return bounds;
+}
+
+// ============================================================================
+// SpectralDropShadow / SpectralDropShadowOnly
+//
+// Drop shadow ≡ blur + tint(SrcIn, color) + offset(translate) + merge(orig).
+// Same recipe Skia's existing `DropShadow` uses (see
+// `make_drop_shadow_graph` in SkDropShadowImageFilter.cpp); only the blur
+// node is different — `SpectralBlur` instead of `Blur`. The recipe itself
+// is the SSoT for "what is a drop shadow" and is mirrored here exactly so
+// that a future change to either path can be diffed against the other.
+// ============================================================================
+
+namespace {
+
+sk_sp<SkImageFilter> make_spectral_drop_shadow_graph(
+        SkVector offset, SkSize sigma, SkColor4f color,
+        sk_sp<SkColorSpace> colorSpace, bool shadowOnly,
+        sk_sp<SkImageFilter> input,
+        const SkImageFilters::CropRect& cropRect) {
+    sk_sp<SkImageFilter> filter = input;
+    filter = SkImageFilters::SpectralBlur(sigma.fWidth, sigma.fHeight,
+                                           std::move(filter));
+    filter = SkImageFilters::ColorFilter(
+        SkColorFilters::Blend(color, std::move(colorSpace),
+                               SkBlendMode::kSrcIn),
+        std::move(filter));
+    filter = SkImageFilters::MatrixTransform(
+        SkMatrix::Translate(offset.fX, offset.fY),
+        SkFilterMode::kLinear,
+        std::move(filter));
+    if (!shadowOnly) {
+        filter = SkImageFilters::Merge(std::move(filter), std::move(input));
+    }
+    if (cropRect) {
+        filter = SkImageFilters::Crop(*cropRect, std::move(filter));
+    }
+    return filter;
+}
+
+}  // namespace
+
+// Both factory variants share input-validation. Invalid σ would otherwise
+// silently produce a no-blur shadow because SpectralBlur returns null for
+// bad sigma and the surrounding chain treats a null filter as "use source."
+static bool drop_shadow_args_valid(SkScalar dx, SkScalar dy,
+                                    SkScalar sigmaX, SkScalar sigmaY) {
+    return SkIsFinite(dx, dy)
+        && SkIsFinite(sigmaX, sigmaY)
+        && sigmaX >= 0.0f && sigmaY >= 0.0f;
+}
+
+sk_sp<SkImageFilter> SkImageFilters::SpectralDropShadow(
+        SkScalar dx, SkScalar dy, SkScalar sigmaX, SkScalar sigmaY,
+        SkColor4f color, sk_sp<SkColorSpace> colorSpace,
+        sk_sp<SkImageFilter> input,
+        const CropRect& cropRect) {
+    if (!drop_shadow_args_valid(dx, dy, sigmaX, sigmaY)) {
+        return nullptr;
+    }
+    return make_spectral_drop_shadow_graph(
+        {dx, dy}, {sigmaX, sigmaY}, color, std::move(colorSpace),
+        /*shadowOnly=*/false, std::move(input), cropRect);
+}
+
+sk_sp<SkImageFilter> SkImageFilters::SpectralDropShadowOnly(
+        SkScalar dx, SkScalar dy, SkScalar sigmaX, SkScalar sigmaY,
+        SkColor4f color, sk_sp<SkColorSpace> colorSpace,
+        sk_sp<SkImageFilter> input,
+        const CropRect& cropRect) {
+    if (!drop_shadow_args_valid(dx, dy, sigmaX, sigmaY)) {
+        return nullptr;
+    }
+    return make_spectral_drop_shadow_graph(
+        {dx, dy}, {sigmaX, sigmaY}, color, std::move(colorSpace),
+        /*shadowOnly=*/true, std::move(input), cropRect);
 }

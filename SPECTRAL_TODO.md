@@ -178,13 +178,18 @@ makes natural.
       crossover lives around DCT≈Perlin; document the σ regimes where
       each wins.
 
-### 7. Drop shadow / inner shadow (`SkDropShadowImageFilter`)
-Drop shadow = blur ∘ offset ∘ alpha-extract ∘ tint-and-composite. The
-blur step is the heavy one and falls under #4. After #4 lands, drop
-shadow benefits transparently.
+### 7. Drop shadow / inner shadow
+Drop shadow ≡ blur + tint(SrcIn) + offset + merge(orig). The blur is
+the heavy step and falls out of #4. After #4 landed, the recipe is just
+public-API composition.
 
-- [ ] Verify `SkDropShadowImageFilter` is using `SkBlurImageFilter` under
-      the hood (it is), no further work needed beyond #4.
+- [x] `SkImageFilters::SpectralDropShadow` and
+      `SkImageFilters::SpectralDropShadowOnly`. The same recipe Skia's
+      regular `DropShadow` uses (cf. `make_drop_shadow_graph` in
+      `SkDropShadowImageFilter.cpp`), with `SpectralBlur` as the blur
+      step. Three integration tests cover factory validation, the
+      with-original variant, and the shadow-only variant. *(See
+      SPECTRAL_PROGRESS.md §14.)*
 
 ### 8. Kawase / dual-Kawase blur (`gm/kawase_blur_rt.cpp`)
 Iterative approximation of Gaussian; currently used in some mobile-GPU

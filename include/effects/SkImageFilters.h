@@ -148,6 +148,50 @@ public:
                                               const CropRect& cropRect = {});
 
     /**
+     *  Drop shadow that uses `SpectralBlur` for the shadow blur step.
+     *  Otherwise identical in shape to `DropShadow` — composition of
+     *  blur + tint + offset + merge with the original. CPU-only in
+     *  this revision (inherits `SpectralBlur`'s constraint).
+     */
+    static sk_sp<SkImageFilter> SpectralDropShadow(SkScalar dx, SkScalar dy,
+                                                    SkScalar sigmaX, SkScalar sigmaY,
+                                                    SkColor4f color,
+                                                    sk_sp<SkColorSpace> colorSpace,
+                                                    sk_sp<SkImageFilter> input,
+                                                    const CropRect& cropRect = {});
+    static sk_sp<SkImageFilter> SpectralDropShadow(SkScalar dx, SkScalar dy,
+                                                    SkScalar sigmaX, SkScalar sigmaY,
+                                                    SkColor color,
+                                                    sk_sp<SkImageFilter> input,
+                                                    const CropRect& cropRect = {}) {
+        return SpectralDropShadow(dx, dy, sigmaX, sigmaY,
+                                   SkColor4f::FromColor(color), /*colorSpace=*/nullptr,
+                                   std::move(input), cropRect);
+    }
+
+    /**
+     *  Drop-shadow-only variant of `SpectralDropShadow` — emits just
+     *  the offset, blurred, tinted shadow without the original input on
+     *  top. Use when composing into a larger filter graph.
+     */
+    static sk_sp<SkImageFilter> SpectralDropShadowOnly(SkScalar dx, SkScalar dy,
+                                                        SkScalar sigmaX, SkScalar sigmaY,
+                                                        SkColor4f color,
+                                                        sk_sp<SkColorSpace> colorSpace,
+                                                        sk_sp<SkImageFilter> input,
+                                                        const CropRect& cropRect = {});
+    static sk_sp<SkImageFilter> SpectralDropShadowOnly(SkScalar dx, SkScalar dy,
+                                                        SkScalar sigmaX, SkScalar sigmaY,
+                                                        SkColor color,
+                                                        sk_sp<SkImageFilter> input,
+                                                        const CropRect& cropRect = {}) {
+        return SpectralDropShadowOnly(dx, dy, sigmaX, sigmaY,
+                                       SkColor4f::FromColor(color),
+                                       /*colorSpace=*/nullptr,
+                                       std::move(input), cropRect);
+    }
+
+    /**
      *  Create a filter that applies the color filter to the input filter results.
      *  @param cf       The color filter that transforms the input image.
      *  @param input    The input filter, or uses the source bitmap if this is null.

@@ -1188,3 +1188,73 @@ hits. Fix was reordering: compute the gradient first, move second.
   blur through this rather than `SkBlurImageFilter`. Trivially possible
   via filter composition today (caller can build a custom drop-shadow
   by chaining `SpectralBlur` + offset + blend).
+
+## 14. Tier 7 — `SkImageFilters::SpectralDropShadow`
+
+Drop shadow falls out of the spectral blur as just composition. The
+recipe Skia's existing `DropShadow` uses (cf. `make_drop_shadow_graph`
+in `SkDropShadowImageFilter.cpp`):
+
+```
+input → SpectralBlur(σ_x, σ_y) → ColorFilter(Blend(color, kSrcIn))
+      → MatrixTransform(Translate(dx, dy), kLinear)
+      → Merge(↑, original_input)        [skipped for *Only variant]
+      → Crop(cropRect)                  [if requested]
+```
+
+Mirrored here as `make_spectral_drop_shadow_graph` in the same file as
+`SkSpectralBlurImageFilter` so the composition is one place. The recipe
+itself is the SSoT for "what a drop shadow is"; we kept the structure
+*identical* to upstream so a future recipe-shape change can be diffed
+across both paths trivially.
+
+Public factories (in `include/effects/SkImageFilters.h`):
+
+```cpp
+static sk_sp<SkImageFilter> SpectralDropShadow(
+    SkScalar dx, SkScalar dy, SkScalar sigmaX, SkScalar sigmaY,
+    SkColor4f color, sk_sp<SkColorSpace> colorSpace,
+    sk_sp<SkImageFilter> input, const CropRect& cropRect = {});
+
+static sk_sp<SkImageFilter> SpectralDropShadowOnly(
+    SkScalar dx, SkScalar dy, SkScalar sigmaX, SkScalar sigmaY,
+    SkColor4f color, sk_sp<SkColorSpace> colorSpace,
+    sk_sp<SkImageFilter> input, const CropRect& cropRect = {});
+```
+
+Both have `SkColor` overloads matching the existing `DropShadow` API.
+
+### 14.1 Bug surfaced and fixed: silent invalid-σ shadows
+
+The `PublicAPI` test caught a real defect. Without input validation in
+the factories, an invalid sigma (negative or NaN) would cause
+`SpectralBlur` to return null inside the chain — and the rest of the
+filter graph treats a null filter as "use the source bitmap." Result:
+a no-blur drop shadow that silently ignores the requested σ. Added
+explicit validation:
+
+```cpp
+static bool drop_shadow_args_valid(SkScalar dx, SkScalar dy,
+                                    SkScalar sigmaX, SkScalar sigmaY) {
+    return SkIsFinite(dx, dy)
+        && SkIsFinite(sigmaX, sigmaY)
+        && sigmaX >= 0.0f && sigmaY >= 0.0f;
+}
+```
+
+…called at the top of both factories. Same SSoT discipline that
+extracted `apply_spectral_heat_kernel_a8` — let one helper own a
+property; check it once.
+
+### 14.2 Integration test results
+
+| Test | Centre pixel | Shadow-at-offset pixel |
+|---|---|---|
+| `SkSpectralDropShadow_RendersOriginalAndShadow` | `#ffffffff` (full white from original) | `#ff000000` (full black shadow) |
+| `SkSpectralDropShadow_OnlyRendersShadow` | `#5d000000` (low-α shadow tail; no original) | `#ff000000` (full black shadow) |
+| `SkSpectralDropShadow_PublicAPI` | factory rejects negative σ, NaN σ; accepts valid | — |
+
+The two variants are observably different in the right places — original
+visible at the centre in the regular drop shadow, only shadow tail
+visible in the drop-shadow-only variant. Both render the shadow body
+identically at the offset position.
