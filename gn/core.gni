@@ -439,6 +439,8 @@ skia_core_sources = [
   "$_src/core/SkLatticeDCT.cpp",
   "$_src/core/SkLatticeDCT.h",
   "$_src/core/SkPhase9BIP.h",
+  "$_src/core/SkRadix2FFT.cpp",
+  "$_src/core/SkRadix2FFT.h",
   "$_src/core/SkSpectralBlur.cpp",
   "$_src/core/SkSpectralBlur.h",
   "$_src/core/SkMaskCache.cpp",

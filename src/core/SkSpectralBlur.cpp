@@ -16,6 +16,7 @@
 #include "src/base/SkVx.h"
 #include "src/core/SkLatticeDCT.h"
 #include "src/core/SkMask.h"
+#include "src/core/SkRadix2FFT.h"
 
 #include <algorithm>
 #include <cmath>
@@ -208,23 +209,41 @@ SkIPoint SkSpectralMaskBlurA8_DCT(double sigmaW,
         return {0, 0};
     }
 
-    const size_t N = SkToSizeT(p.dstW) * SkToSizeT(p.dstH);
+    // Pad the working grid to next power of 2 in each dimension so the
+    // FFT-based DCT fast path engages. The added pad is zero (extends the
+    // implicit dst-is-zero-outside-the-mask assumption); the source mass is
+    // already inside a 3σ border, so reflections off the padded boundary
+    // do not affect pixels within the original (p.dstW × p.dstH) region
+    // beyond a small numerical drift (verified by parity test).
+    const int padW = SkNextPow2(p.dstW);
+    const int padH = SkNextPow2(p.dstH);
+    const size_t N = SkToSizeT(padW) * SkToSizeT(padH);
     skia_private::AutoTMalloc<double> work(N);
     skia_private::AutoTMalloc<double> spec(N);
 
-    // Lift uint8 → double, run DCT-II, apply heat kernel transfer, run
-    // inverse DCT-III, clamp and store.
     uint8_t* dstImg = dst->image();
-    for (size_t i = 0; i < N; ++i) work[i] = static_cast<double>(dstImg[i]);
+    // Lift uint8 → double, copy dst into top-left of padded grid, zero
+    // the right and bottom strips.
+    std::memset(work.get(), 0, N * sizeof(double));
+    for (int y = 0; y < p.dstH; ++y) {
+        const uint8_t* srcRow = dstImg + y * p.dstW;
+        double*        dstRow = work.get() + y * padW;
+        for (int x = 0; x < p.dstW; ++x) dstRow[x] = static_cast<double>(srcRow[x]);
+    }
 
-    SkDCT2_2d(work.get(), spec.get(), p.dstW, p.dstH);
-    SkApplyLatticeHeatKernel(spec.get(), p.dstW, p.dstH, sigmaW, sigmaH);
-    SkDCT3_2d(spec.get(), work.get(), p.dstW, p.dstH);
+    SkDCT2_2d(work.get(), spec.get(), padW, padH);
+    SkApplyLatticeHeatKernel(spec.get(), padW, padH, sigmaW, sigmaH);
+    SkDCT3_2d(spec.get(), work.get(), padW, padH);
 
-    for (size_t i = 0; i < N; ++i) {
-        const double v = std::round(work[i]);
-        const int    iv = (v < 0.0) ? 0 : (v > 255.0) ? 255 : static_cast<int>(v);
-        dstImg[i] = static_cast<uint8_t>(iv);
+    // Crop back to (p.dstW × p.dstH), clamping.
+    for (int y = 0; y < p.dstH; ++y) {
+        uint8_t*      dstRow = dstImg     + y * p.dstW;
+        const double* srcRow = work.get() + y * padW;
+        for (int x = 0; x < p.dstW; ++x) {
+            const double v = std::round(srcRow[x]);
+            const int    iv = (v < 0.0) ? 0 : (v > 255.0) ? 255 : static_cast<int>(v);
+            dstRow[x] = static_cast<uint8_t>(iv);
+        }
     }
     return {p.borderW, p.borderH};
 }
