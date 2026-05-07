@@ -21,9 +21,12 @@ namespace {
 constexpr double kPi = 3.14159265358979323846;
 
 // Numerical Recipes LCG. Visualization-grade; not cryptographic.
+// Seed-bit-0 is preserved (the original `seed | 1u` defensive init
+// would have collapsed it). LCG starting from 0 is safe — the additive
+// constant immediately drives the state non-zero on the first step.
 struct LCG {
     uint32_t s;
-    explicit LCG(uint32_t seed) : s(seed | 1u) {}  // ensure non-zero state
+    explicit LCG(uint32_t seed) : s(seed) {}
     uint32_t next() { s = s * 1664525u + 1013904223u; return s; }
     // Uniform in (0, 1] — exclude 0 so log() is safe in Box-Muller.
     double uniform() {

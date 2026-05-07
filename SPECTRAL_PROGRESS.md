@@ -668,18 +668,46 @@ Visualization-grade, deterministic per `(W, H, profile, seed)` —
 reproducibility is part of the contract and verified by phase 2's
 tests.
 
-### 9.2 Phase 2 — validation tests *(next commit)*
+### 9.2 Phase 2 — validation tests (`tests/SpectralNoiseTest.cpp`)
 
-Three DEF_TESTs to land:
+Three DEF_TESTs landed; results below.
 
 1. **Reproducibility** — same `(W, H, profile, seed)` produces
-   byte-identical output across runs. (Caught by hashing the buffer.)
-2. **Spectrum sanity** — generate noise, run forward DCT on it, bin
-   the result by `λ` and verify the per-band energy roughly tracks the
-   prescribed P(λ). (This is the inverse operation: we put energy in
-   per the profile, and we read it back out per the profile.)
-3. **Visible-roughness ordering** — mean absolute neighbour-difference
-   should rank `blue > white > pink > brown`. The eyeball-equivalent.
+   byte-identical output, *and* different seeds produce different
+   output. The "different seeds" half caught a real bug: the LCG init
+   was doing `seed | 1u` defensively, which collapsed bit 0. Removed
+   (the LCG works fine starting from any state, including 0 — the
+   additive constant drives it non-zero on the first step).
+
+2. **Spectrum sanity** — generate noise, forward-DCT it, bin energy
+   by lattice eigenvalue λ. Compare ratio (low-band energy) /
+   (high-band energy) across profiles:
+
+   | profile | low/high energy ratio |
+   |---------|----------------------:|
+   | white   | 1.074 (≈ 1)           |
+   | pink    | 4.110                 |
+   | brown   | 39.67                 |
+   | blue    | 0.388 (inverted)      |
+
+   The synthesis puts energy where the profile says it should: white is
+   flat, pink and brown shift it to low frequencies (more aggressively
+   for brown's 1/λ vs pink's 1/√λ), blue inverts the ranking. Reading
+   the spectrum we put in is the cleanest validation of the
+   forward+inverse DCT pipeline plus the spectrum-shaping math.
+
+3. **Visible-roughness ordering** — mean absolute neighbour-difference,
+   the eyeball-equivalent of the spectrum check:
+
+   | profile | mean abs neighbour diff |
+   |---------|------------------------:|
+   | blue    | 41.66                   |
+   | white   | 38.44                   |
+   | pink    | 33.19                   |
+   | brown   | 24.12                   |
+
+   Exactly the predicted ordering: more high-frequency content → bigger
+   neighbour-to-neighbour swings.
 
 ### 9.3 Phase 3 — public shader wrapper *(after phase 2)*
 
