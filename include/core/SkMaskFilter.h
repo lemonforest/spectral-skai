@@ -34,6 +34,26 @@ public:
     static sk_sp<SkMaskFilter> MakeBlur(SkBlurStyle style, SkScalar sigma,
                                         bool respectCTM = true);
 
+    /** Create a bilateral / edge-preserving mask filter.
+     *
+     *  Anisotropic diffusion (Perona-Malik) on the mask: smooths within
+     *  flat regions while preserving edges. The diffusion coefficient
+     *  drops where adjacent pixel intensities differ a lot, suppressing
+     *  flow across edges.
+     *
+     *  @param sigmaSpatial Spatial spread, analogous to a Gaussian σ.
+     *                      Must be > 0. Scaled by the CTM if respectCTM.
+     *  @param sigmaRange   Edge sensitivity in alpha units (typical
+     *                      8..64). Must be > 0. Smaller → sharper edges
+     *                      preserved; larger → closer to plain blur.
+     *  @param respectCTM   If true, sigmaSpatial is scaled by the CTM.
+     *  @return A new bilateral mask filter, or null if parameters are
+     *          out of range.
+     */
+    static sk_sp<SkMaskFilter> MakeBilateral(SkScalar sigmaSpatial,
+                                              SkScalar sigmaRange,
+                                              bool respectCTM = true);
+
     static sk_sp<SkMaskFilter> Deserialize(const void* data, size_t size,
                                            const SkDeserialProcs* procs = nullptr);
 

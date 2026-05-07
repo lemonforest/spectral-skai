@@ -23,7 +23,10 @@ Skia. Two branches off `main`:
 | 8 | `1749dc17` Progress report v1                                        | First version of this document.                                                                                                                               |
 | 9 | `8bacab42` SOA radix-2 FFT, real-input FFT, last-stage SIMD          | `SkComplex` (AOS) → `double* re, im` (SOA). Length-N → length-(N/2) complex FFT for real input via Makhoul pack/unsplit. SIMD on the final FFT stage.        |
 | 10| `0cbd25e7` Refresh progress doc with release numbers + crossovers    | TODO checkboxes + release-build wall-clock + the σ-regime analysis (where DCT vs FwdEuler vs Gaussian each win).                                              |
-| 11| (this commit)                                                        | **Tier 3.9 phase 1: bilateral diffusion skeleton.** `SkSpectralBilateral.{h,cpp}` lands the Perona-Malik anisotropic-diffusion operator on A8 masks.          |
+| 11| `2fe97431` Tier 3.9 phase 1: bilateral diffusion skeleton            | `SkSpectralBilateral.{h,cpp}` lands the Perona-Malik anisotropic-diffusion operator on A8 masks.                                                              |
+| 12| `5295947d` Tier 3.9 phase 2: validation + edge-preservation result   | Three DEF_TESTs; headline: bilateral preserves a step edge at gradient 255 while plain heat smears it to 26.                                                  |
+| 13| `233c89a3` Tier 3.9 phase 3: BIP variant deferred to multi-channel   | Decision recorded — Phase-9 BIP form is the right tool for ARGB32, not A8.                                                                                    |
+| 14| (this commit)                                                        | **Tier 3.9 phase 4: public `SkMaskFilter::MakeBilateral`.** `SkBilateralMaskFilterImpl` subclasses `SkMaskFilterBase`; wrapper + serialization + 3 tests.     |
 
 The substrate that emerged from this work (in `src/core/`):
 
@@ -569,3 +572,52 @@ follow-on item in §9 of the TODO), implement the BIP-encoded similarity
 as the primary kernel and the multi-dim Gaussian as the reference. The
 substrate already in place (`SkPhase9BIP.h`) is exactly what's needed
 for that extension.
+
+### 8.4 Phase 4 — public mask-filter wrapper (`SkMaskFilter::MakeBilateral`)
+
+The skeleton + validation prove the operator works at the primitive
+level. To be usable as an actual feature, the bilateral has to be
+reachable from `SkPaint::setMaskFilter(...)` like any other mask
+filter. Landed in this commit:
+
+- `src/core/SkBilateralMaskFilterImpl.{h,cpp}` — `SkMaskFilterBase`
+  subclass that wraps `SkSpectralBilateralBlurA8`. Implements the full
+  base-class contract: `getFormat` returns `kA8_Format`, `filterMask`
+  applies the spectral primitive (with CTM-aware `σ_spatial` clamped at
+  the same 128 ceiling the blur uses), `computeFastBounds` pads by
+  `3·σ_spatial`, `type()` returns the new `kBilateral` enum value, and
+  the flattenable hooks serialize `(σ_spatial, σ_range, respectCTM)`.
+- `include/core/SkMaskFilter.h` — new public factory:
+      `static sk_sp<SkMaskFilter> MakeBilateral(SkScalar sigmaSpatial,
+                                                 SkScalar sigmaRange,
+                                                 bool respectCTM = true);`
+  Returns null on non-finite or non-positive sigma, matching the
+  existing `MakeBlur` convention.
+- `src/core/SkMaskFilterBase.h` — added `kBilateral` to the `Type` enum.
+- `src/core/SkMaskFilter.cpp` — registered the new flattenable in
+  `RegisterFlattenables()` so deserialization works at runtime.
+
+Three integration tests in `tests/SkBilateralMaskFilterTest.cpp`
+(landing alongside the wrapper):
+
+1. **`SkBilateralMaskFilter_PublicAPI`** — factory rejects non-finite,
+   non-positive, and zero sigmas; accepts valid ones; `computeFastBounds`
+   pads by exactly `3·σ_spatial`. (Catches typos in the factory.)
+2. **`SkBilateralMaskFilter_FilterMaskEdgePreservation`** — same step
+   edge as the primitive-level test, run *through* the public mask-filter
+   pipeline (`as_MFB(mf)->filterMask(...)`). Measured max gradient
+   through the filter: **255**, matching the primitive-level result —
+   confirming the wrapper preserves the edge-preserving behaviour
+   without losing it to wiring bugs.
+3. **`SkBilateralMaskFilter_SerializationRoundTrip`** — serialize →
+   deserialize → run both filters on the same input → require identical
+   bytes out. Verifies the flattenable registration is correctly wired
+   (without `sk_register_bilateral_maskfilter_createproc()` in
+   `SkMaskFilter::RegisterFlattenables`, deserialization would silently
+   return null). Currently green: pixel-exact agreement.
+
+That makes `SkMaskFilter::MakeBilateral(σ_spatial, σ_range)` a
+fully-wired Skia feature reachable from any `SkPaint`. There's still
+follow-on work on the TODO (multi-channel ARGB32 + BIP variant; image
+filter pipeline for GPU; GMs; perf hardening) but the basic capability
+— Skia's first edge-preserving mask filter — is now public.

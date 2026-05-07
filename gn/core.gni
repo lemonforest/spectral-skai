@@ -317,6 +317,8 @@ skia_core_sources = [
   "$_src/core/SkBlurEngine.h",
   "$_src/core/SkBlurMask.cpp",
   "$_src/core/SkBlurMask.h",
+  "$_src/core/SkBilateralMaskFilterImpl.cpp",
+  "$_src/core/SkBilateralMaskFilterImpl.h",
   "$_src/core/SkBlurMaskFilterImpl.cpp",
   "$_src/core/SkBlurMaskFilterImpl.h",
   "$_src/core/SkCPUContext.cpp",

@@ -12,8 +12,11 @@
 #include "src/core/SkMaskFilterBase.h"
 struct SkDeserialProcs;
 
+void sk_register_bilateral_maskfilter_createproc();
+
 void SkMaskFilter::RegisterFlattenables() {
     sk_register_blur_maskfilter_createproc();
+    sk_register_bilateral_maskfilter_createproc();
 }
 
 sk_sp<SkMaskFilter> SkMaskFilter::Deserialize(const void* data, size_t size,

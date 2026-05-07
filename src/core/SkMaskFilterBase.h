@@ -66,6 +66,7 @@ public:
         kSDF,
         kShader,
         kTable,
+        kBilateral,
     };
 
     virtual Type type() const = 0;

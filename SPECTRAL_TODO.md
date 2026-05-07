@@ -166,10 +166,15 @@ framework's adaptive-Kuramoto language.
       metric. Implement it as the primary kernel when ARGB32 lands;
       use multi-dim Gaussian as the reference. Reasoning recorded in
       SPECTRAL_PROGRESS.md §8.3.
-- [ ] **`SkBilateralMaskFilter` public API.** Wrap
-      `SkSpectralBilateralBlurA8` behind an `SkMaskFilter` so it's
-      reachable from `SkPaint::setMaskFilter(...)` and from public
-      drawing code. Color formats (ARGB32 / LCD16 / BW) follow.
+- [x] **Public API: `SkMaskFilter::MakeBilateral`.** `SkBilateralMaskFilterImpl`
+      subclasses `SkMaskFilterBase`, wraps `SkSpectralBilateralBlurA8`,
+      handles CTM-aware sigmaSpatial scaling and serialization. Three
+      integration tests (factory validation, filterMask through public
+      pipeline, serialization round-trip) all green. Reachable from any
+      `SkPaint::setMaskFilter(...)`. *(Commit `0xxxxxxx`; see
+      SPECTRAL_PROGRESS.md §8.4.)*
+- [ ] **Color formats (ARGB32 / LCD16 / BW).** A8 only today. ARGB32 is
+      where the BIP variant earns its keep — see deferred item above.
 - [ ] **`SkBilateralImageFilter`** — image-filter equivalent for use
       via `SkImageFilters` and the GPU pipeline. Larger surface; defer
       until the mask-filter path proves out.
