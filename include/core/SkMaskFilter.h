@@ -41,6 +41,16 @@ public:
      *  drops where adjacent pixel intensities differ a lot, suppressing
      *  flow across edges.
      *
+     *  --- Removal note for upstream maintainers ---
+     *  Contributed alongside the spectral effects family (see
+     *  SPECTRAL_PROGRESS.md). No current downstream consumer inside
+     *  Skia, Chrome, Android, or Flutter. If carrying a public
+     *  bilateral mask filter isn't a fit, deleting this declaration
+     *  plus `src/core/SkBilateralMaskFilterImpl.{h,cpp}` is a clean
+     *  removal — the underlying primitive
+     *  (`SkSpectralBilateralBlurA8` in `src/core/SkSpectralBilateral.h`)
+     *  remains available for any internal consumer.
+     *
      *  @param sigmaSpatial Spatial spread, analogous to a Gaussian σ.
      *                      Must be > 0. Scaled by the CTM if respectCTM.
      *  @param sigmaRange   Edge sensitivity in alpha units (typical

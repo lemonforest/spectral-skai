@@ -22,6 +22,18 @@
  * SPECTRAL_TODO.md §9 for the roadmap. Callers who want pipeline
  * integration today can apply this function to their input SkImage and
  * then wrap the result with `SkImageFilters::Image(...)`.
+ *
+ * --- Removal note for upstream maintainers ---
+ * This API was contributed alongside the spectral effects family
+ * (SkImageFilters::SpectralBlur, SkShaders::SpectralNoise,
+ * SkMaskFilter::MakeBilateral). It has no current downstream consumer
+ * inside Skia, Chrome, Android, or Flutter. If carrying a public CPU
+ * bilateral primitive isn't a fit for the project, deleting this
+ * header + its corresponding `src/effects/SkBilateralImage.cpp` is a
+ * clean removal — the underlying operator
+ * (`SkSpectralBilateralBlurRGBA8888`) lives in `src/core/` and stays
+ * available for any internal consumer. See SPECTRAL_PROGRESS.md for
+ * the full provenance.
  */
 
 #ifndef SkBilateralImage_DEFINED

@@ -138,6 +138,20 @@ public:
      *  This is the image-filter counterpart of the spectral path that
      *  `SkMaskFilter::MakeBlur` uses under `SK_SPECTRAL_BLUR`.
      *
+     *  --- Removal note for upstream maintainers ---
+     *  Contributed alongside the spectral effects family (see
+     *  SPECTRAL_PROGRESS.md). The spectral path is 5–13× slower than
+     *  `SkImageFilters::Blur` in the production σ regime — its value
+     *  proposition is mathematical exactness on the lattice Laplacian
+     *  and operator reuse across the family (same heat kernel backs
+     *  RGBA blur, bilateral, and SDF). If carrying it as a public API
+     *  isn't a fit, deleting `SpectralBlur`, `SpectralDropShadow`,
+     *  and `SpectralDropShadowOnly` from this header plus
+     *  `src/effects/imagefilters/SkSpectralBlurImageFilter.cpp` is a
+     *  clean removal — the underlying operator
+     *  (`SkApplySpectralHeatKernelA8` in `src/core/SkSpectralBlur.h`)
+     *  remains for any internal consumer.
+     *
      *  @param sigmaX  Gaussian σ for blurring along X. Must be ≥ 0.
      *  @param sigmaY  Gaussian σ for blurring along Y. Must be ≥ 0.
      *  @param input   The input filter that is blurred; null = source.

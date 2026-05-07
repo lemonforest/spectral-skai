@@ -11,6 +11,15 @@
  * directly. Random DCT coefficients are drawn with E[|ĉ_{k,l}|²] = P(λ),
  * inverse-DCT'd into a tile of grayscale noise, and wrapped as a
  * tileable image-backed shader.
+ *
+ * --- Removal note for upstream maintainers ---
+ * Contributed alongside the spectral effects family. No current
+ * downstream consumer inside Skia, Chrome, Android, or Flutter. If
+ * carrying a public spectral-synthesis noise shader isn't a fit, this
+ * header + `src/effects/SkSpectralNoiseShader.cpp` are a clean
+ * removal; the underlying primitive (`SkSpectralNoiseGenerate` in
+ * `src/core/SkSpectralNoise.{h,cpp}`) stays available for internal
+ * consumers. See SPECTRAL_PROGRESS.md for provenance.
  */
 
 #ifndef SkSpectralNoiseShader_DEFINED
