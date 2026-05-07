@@ -1,0 +1,193 @@
+# Spectral framework — Skia integration TODO
+
+This branch (`spectral-faithful`) ports the antikythera-maths spectral
+framework to Skia primitives that have a natural lattice-Laplacian /
+graph-eigendecomposition interpretation. The mask blur is the first
+primitive landed; this file lists what comes next, in rough priority order.
+
+Substrate already in place:
+
+- `src/core/SkPhase9BIP.h` — uint32 residue vectors, coprime-roll binding,
+  integer-ALU acute-count similarity, FPU-lifted inner product. Reusable
+  whenever a primitive wants to *encode* graphics state into HD space
+  (e.g., bilateral / state-dependent diffusion).
+- `src/core/SkRadix2FFT.{h,cpp}` — minimal radix-2 complex FFT, pow-2
+  lengths only.
+- `src/core/SkLatticeDCT.{h,cpp}` — DCT-II / DCT-III on the lattice
+  Laplacian eigenbasis (Neumann BC), with FFT fast path and direct fallback.
+  `SkApplyLatticeHeatKernel` applies `exp(-(σ²/2)·λ_{k,l})` per coefficient.
+
+## Tier 1 — finish the blur story
+
+### 1. Make the FFT-DCT actually fast
+The current radix-2 FFT is correct but its constants dominate at typical
+mask sizes. Concrete work, in payoff order:
+
+- [ ] **Precompute twiddle tables** keyed on `N`. Hoist `cos`/`sin` out of
+      the butterfly inner loop. Cache per-thread or in a global LRU.
+- [ ] **Length-N real FFT** for real input (Bergland's trick or pack-and-split).
+      Replaces the length-2N complex FFT used today. ~2× win.
+- [ ] **Caller-supplied scratch buffer** API (no `AutoTMalloc` per 1D
+      transform). Per-blur scratch budget ≈ `2 · padW · padH · sizeof(double)`.
+- [ ] **Skip the column transpose**: do the column pass directly in column-
+      major order (or transpose-once-cache-friendly).
+- [ ] **SIMD butterflies** via SkVx (AVX2/NEON). Twiddles in float32 with
+      double accumulation if precision matters.
+- [ ] **Mixed-radix or Bluestein** for non-pow-2 N — eliminates the
+      pad-to-pow-2 step and the ~1.5× pixel count penalty.
+
+Acceptance: spectral DCT path matches separable Gaussian wall-clock at σ ≥ 8
+in release build at typical text-rendering mask sizes.
+
+### 2. Cover the remaining mask formats
+`SkSpectralMaskBlurA8_DCT` is A8-only. Other formats currently fall through
+to the FPU-ref Gaussian.
+
+- [ ] **kBW (1-bit)** — expand to A8 on the way in (existing `AlphaIter`
+      pattern works) and re-quantize on output. Or: do the diffusion on
+      A8 and only write back to BW.
+- [ ] **kARGB32** — four parallel A8 blurs, one per channel. Trivial to
+      stack on top of the A8 path.
+- [ ] **kLCD16** — three channels (RGB565). Same approach as ARGB32.
+
+### 3. Anisotropic σ (`sigmaW ≠ sigmaH`)
+The DCT path already handles per-axis σ via `SkApplyLatticeHeatKernel`.
+The Forward Euler path doesn't; today it bakes a geometric-mean σ.
+Skia's public API forces sigmaW == sigmaH today (per the TODO comment in
+`SkMaskBlurFilter::blur`); when that constraint relaxes the spectral
+path is already ready. The FwdEuler path needs splitting.
+
+- [ ] FwdEuler: separate per-axis pass counts.
+
+## Tier 2 — extend to other Skia primitives
+
+### 4. `SkBlurImageFilter` (image-filter Gaussian)
+Same heat-kernel math, different entry point. Currently goes through
+`SkBlurEngine` which has a separable-Gaussian implementation. The spectral
+path generalizes cleanly because image filters operate on RGBA8 / F16
+buffers — same DCT machinery, four (or three + alpha) channels.
+
+- [ ] Add `SkSpectralImageBlur` as a `SkBlurEngine::BlurAlgorithm`.
+- [ ] Wire in behind a flag; A/B against the existing engine on the
+      Skia perf bots.
+
+### 5. `SkMatrixConvolutionImageFilter`
+A general 2D convolution. Today: direct convolution in pixel space
+(O(N · k²) for kernel size k). Above k ≈ 7 the spectral path
+(FFT(image) · FFT(kernel) → IFFT) wins.
+
+- [ ] Detect kernel size; route k ≥ 7 through FFT-multiply.
+- [ ] Reuse `SkRadix2FFT` once the real-FFT and twiddle-cache work above
+      is done.
+
+### 6. `SkPerlinNoiseShaderImpl`
+Perlin / fractal noise is naturally a spectral synthesis problem: define
+the desired frequency spectrum, IFFT to spatial domain. The current Skia
+implementation is procedural (gradient-based). A spectral synthesis path
+would let users specify directly the noise's power-spectrum shape (1/f,
+pink, blue, anisotropic) — which the framework's eigenmode language
+makes natural.
+
+- [ ] Prototype `SkSpectralNoiseShader` that synthesizes via DCT eigenmodes
+      with prescribed amplitude/phase per (k, l).
+- [ ] Compare: visual quality, performance, parameter ergonomics.
+
+### 7. Drop shadow / inner shadow (`SkDropShadowImageFilter`)
+Drop shadow = blur ∘ offset ∘ alpha-extract ∘ tint-and-composite. The
+blur step is the heavy one and falls under #4. After #4 lands, drop
+shadow benefits transparently.
+
+- [ ] Verify `SkDropShadowImageFilter` is using `SkBlurImageFilter` under
+      the hood (it is), no further work needed beyond #4.
+
+### 8. Kawase / dual-Kawase blur (`gm/kawase_blur_rt.cpp`)
+Iterative approximation of Gaussian; currently used in some mobile-GPU
+paths because separable Gaussian is bandwidth-bound. The spectral closed
+form is exact; for very large σ on large surfaces it may also win.
+
+- [ ] Compare DCT-spectral against Kawase at large σ ∈ {16, 32, 64} on
+      surfaces ≥ 1024².
+
+## Tier 3 — primitives where the framework's *state-dependent* operator matters
+
+The notebook's `W_ij(φ) = W_ij^(0) · (1 + α cos(n_ij φ_i − m_ij φ_j))`
+is exactly a state-dependent edge weight. In graphics terms: the operator
+adapts to local image content.
+
+### 9. Bilateral / edge-preserving smoothing
+Bilateral filter ≡ heat equation with a spatially-varying diffusion
+coefficient that drops where local gradients are large. Reformulating it
+as a graph Laplacian with state-dependent W_ij is a direct match for the
+framework's adaptive-Kuramoto language.
+
+- [ ] Define `SkAdaptiveLaplacian` with W_ij that gates on local pixel
+      similarity (range-Gaussian × spatial-Gaussian).
+- [ ] Prototype `SkBilateralImageFilter` — currently absent from Skia;
+      this would add it via the spectral substrate.
+
+### 10. Distance fields (`SkDistanceFieldGen`)
+SDF is not directly a heat-kernel operation, but the eikonal equation
+|∇φ| = 1 has a spectral relaxation (the Hopf-Lax minimum-time formulation
+maps to a heat-kernel limit at small viscosity). Less faithful than
+the heat-equation primitives above; experimental.
+
+- [ ] Read up on Belkin & Niyogi heat-kernel-based distance estimation.
+- [ ] Prototype SDF via `SkApplyLatticeHeatKernel` at very small σ followed
+      by `-σ² · log(blur)`. Compare against the existing 8-SED chamfer.
+
+### 11. Heat-kernel signature for shape descriptors
+Sun-Ovsjanikov-Guibas (2009): the diagonal of the heat kernel
+e^{-tL}(p, p) at multiple t values is a multi-scale shape descriptor.
+Useful for icon hashing, glyph similarity, CAS-style content lookup.
+
+- [ ] Research-grade. Skip unless someone has a concrete consumer.
+
+## Tier 4 — primitives where the framework does *not* fit
+
+For completeness — places I considered and ruled out:
+
+- **AAA path scan conversion** (`SkScan_AAAPath`): edge integration along
+  scanlines, not naturally a graph operation. Gemini's diff treated it as
+  a graph by force; the math doesn't pay back.
+- **Color matrix / channel filters**: pointwise pixel ops; no spatial
+  structure for a Laplacian to act on.
+- **Path stroking / offsetting**: geometric, not field-based.
+
+## Tier 5 — cross-cutting plumbing
+
+### 12. Power-of-Ten audit ratchet
+Pin Power-of-Ten compliance for the spectral subdirectory:
+
+- [ ] Add a build-time check: every function in `SkLatticeDCT.cpp`,
+      `SkRadix2FFT.cpp`, `SkSpectralBlur.cpp` ≤ 60 lines.
+- [ ] Mechanical assertion-density check (Holzmann's discipline: ≥ 2
+      asserts per function).
+- [ ] `-Werror -Wall -Wextra -Wpedantic` for these TUs (already passing).
+
+### 13. Three-backend parity (FwdEuler ↔ DCT-direct ↔ DCT-FFT)
+The framework's `bip` / `c` / `fpu-ref` discipline. We have FwdEuler
+(integer-ALU stage) and DCT (FPU-lifted stage), but no separate `bip`
+backend yet — the Phase-9 BIP machinery is in place but not consumed.
+
+- [ ] Add a third path that uses `SkPhase9BIP` to encode pixel state and
+      `SkApplyLatticeHeatKernel` to evolve. This is research-flavored —
+      the BIP encoding doesn't naturally produce blur output, but it
+      could drive an *adaptive* blur where local resonance modulates
+      the diffusion coefficient. See #9.
+
+### 14. GMs
+Once the spectral path is enabled by default for any primitive, the
+gold-master images for that primitive will diff. Plan:
+
+- [ ] Initially gate on `SK_SPECTRAL_BLUR=1`; default OFF so production
+      GMs are stable.
+- [ ] When ready to flip default: regenerate GMs in a single coherent
+      commit; document the per-pixel max-abs delta vs the prior Gaussian.
+
+---
+
+Status of pieces above:
+- Mask blur: **landed** (FwdEuler + DCT-direct + DCT-FFT paths all in)
+- Radix-2 FFT: **landed**, perf optimization deferred (Tier 1.1)
+- Power-of-Ten posture: **OK** for the spectral TUs; ratchet (12) deferred
+- Other primitives: all **TODO**
