@@ -157,3 +157,139 @@ SkIPoint SkSpectralBilateralBlurA8(double sigmaSpatial,
 
     return {borderW, borderH};
 }
+
+// ============================================================================
+// True 4-channel bilateral on RGBA8888 — see SkSpectralBilateral.h for the
+// math. Joint similarity across all four channels via Euclidean distance²
+// in (R, G, B, A) space; the same scalar weight diffuses every channel.
+// Neumann BC (off-image neighbour replaced by self) for image-filter use.
+// ============================================================================
+
+namespace {
+
+// Force-inline pixel access. The implementation operates in unpacked
+// per-channel uint8 form; the byte layout of the input/output stays in the
+// caller's memory.
+struct Pixel { uint8_t r, g, b, a; };
+
+inline Pixel load_pixel(const uint8_t* row, int x) {
+    const uint8_t* p = row + x * 4;
+    return Pixel{ p[0], p[1], p[2], p[3] };
+}
+inline void store_pixel(uint8_t* row, int x, Pixel p) {
+    uint8_t* d = row + x * 4;
+    d[0] = p.r; d[1] = p.g; d[2] = p.b; d[3] = p.a;
+}
+
+// Squared distance² between two pixels (always fits in int — max value
+// 4 * 255² ≈ 260K).
+inline int dist2(Pixel a, Pixel b) {
+    const int dr = int(a.r) - int(b.r);
+    const int dg = int(a.g) - int(b.g);
+    const int db = int(a.b) - int(b.b);
+    const int da = int(a.a) - int(b.a);
+    return dr*dr + dg*dg + db*db + da*da;
+}
+
+// Single Forward Euler pass on RGBA8888. Same Δt = 1/4 stability bound
+// as the A8 case, since W_ij ≤ 1 means the modified operator is no more
+// diffusive than the plain heat equation.
+void bilateral_rgba_pass(int W, int H,
+                          const uint8_t* src, size_t srcStride,
+                          uint8_t* dst, size_t dstStride,
+                          double inv2sigmaR2) {
+    constexpr double kDeltaT = 0.25;
+    SkASSERT(src && dst && src != dst);
+    SkASSERT(W > 0 && H > 0);
+
+    for (int y = 0; y < H; ++y) {
+        const uint8_t* sRow      = src + y * srcStride;
+        const uint8_t* sRowUp    = (y > 0)     ? src + (y - 1) * srcStride : sRow;
+        const uint8_t* sRowDown  = (y < H - 1) ? src + (y + 1) * srcStride : sRow;
+        uint8_t*       dRow      = dst + y * dstStride;
+
+        for (int x = 0; x < W; ++x) {
+            const Pixel pi = load_pixel(sRow, x);
+            const Pixel pUp = load_pixel(sRowUp,   x);
+            const Pixel pDn = load_pixel(sRowDown, x);
+            const Pixel pLf = (x > 0)     ? load_pixel(sRow, x - 1) : pi;
+            const Pixel pRt = (x < W - 1) ? load_pixel(sRow, x + 1) : pi;
+
+            const double wU = std::exp(-dist2(pUp, pi) * inv2sigmaR2);
+            const double wD = std::exp(-dist2(pDn, pi) * inv2sigmaR2);
+            const double wL = std::exp(-dist2(pLf, pi) * inv2sigmaR2);
+            const double wR = std::exp(-dist2(pRt, pi) * inv2sigmaR2);
+
+            // Per-channel flux — same scalar weights, different channel deltas.
+            auto chFlux = [&](int ci, int cU, int cD, int cL, int cR) {
+                return wU * (cU - ci) + wD * (cD - ci)
+                     + wL * (cL - ci) + wR * (cR - ci);
+            };
+            const double fR = chFlux(pi.r, pUp.r, pDn.r, pLf.r, pRt.r);
+            const double fG = chFlux(pi.g, pUp.g, pDn.g, pLf.g, pRt.g);
+            const double fB = chFlux(pi.b, pUp.b, pDn.b, pLf.b, pRt.b);
+            const double fA = chFlux(pi.a, pUp.a, pDn.a, pLf.a, pRt.a);
+
+            auto clamp_round = [](double v) -> uint8_t {
+                const double r = std::round(v);
+                return r < 0.0 ? 0 : r > 255.0 ? 255 : static_cast<uint8_t>(r);
+            };
+            store_pixel(dRow, x, Pixel{
+                clamp_round(pi.r + kDeltaT * fR),
+                clamp_round(pi.g + kDeltaT * fG),
+                clamp_round(pi.b + kDeltaT * fB),
+                clamp_round(pi.a + kDeltaT * fA),
+            });
+        }
+    }
+}
+
+int passes_for_sigma_rgba(double sigmaSpatial) {
+    SkASSERT(sigmaSpatial > 0);
+    return std::max(1,
+        SkScalarCeilToInt(SkDoubleToScalar(2.0 * sigmaSpatial * sigmaSpatial)));
+}
+
+}  // namespace
+
+void SkSpectralBilateralBlurRGBA8888(int W, int H,
+                                      const uint8_t* src, size_t srcRowBytes,
+                                      uint8_t* dst,       size_t dstRowBytes,
+                                      double sigmaSpatial,
+                                      double sigmaRange) {
+    SkASSERT(src && dst);
+    SkASSERT(W > 0 && H > 0);
+    SkASSERT(sigmaSpatial > 0 && sigmaRange > 0);
+    SkASSERT(srcRowBytes >= SkToSizeT(W) * 4);
+    SkASSERT(dstRowBytes >= SkToSizeT(W) * 4);
+
+    const int    passes      = passes_for_sigma_rgba(sigmaSpatial);
+    const double inv2sigmaR2 = 1.0 / (2.0 * sigmaRange * sigmaRange);
+    const size_t bytes       = SkToSizeT(W) * 4 * SkToSizeT(H);
+
+    // Working buffers: contiguous (W*4 stride). One holds current state, the
+    // other receives the next pass; we swap each iteration. Initial state is
+    // copied from src (which may have a non-contiguous srcRowBytes).
+    skia_private::AutoTMalloc<uint8_t> bufA(bytes);
+    skia_private::AutoTMalloc<uint8_t> bufB(bytes);
+    for (int y = 0; y < H; ++y) {
+        std::memcpy(bufA.get() + y * SkToSizeT(W) * 4,
+                    src + y * srcRowBytes,
+                    SkToSizeT(W) * 4);
+    }
+    uint8_t* a = bufA.get();
+    uint8_t* b = bufB.get();
+    const size_t stride = SkToSizeT(W) * 4;
+
+    for (int p = 0; p < passes; ++p) {
+        bilateral_rgba_pass(W, H, a, stride, b, stride, inv2sigmaR2);
+        std::swap(a, b);
+    }
+
+    // Copy result out, accounting for caller-supplied dstRowBytes.
+    for (int y = 0; y < H; ++y) {
+        std::memcpy(dst + y * dstRowBytes,
+                    a + y * stride,
+                    SkToSizeT(W) * 4);
+    }
+}

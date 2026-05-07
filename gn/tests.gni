@@ -28,6 +28,7 @@ tests_sources = [
   "$_tests/SkBilateralMaskFilterTest.cpp",
   "$_tests/SkSpectralNoiseShaderTest.cpp",
   "$_tests/SpectralAnisotropicTest.cpp",
+  "$_tests/SpectralBilateralRGBA8888Test.cpp",
   "$_tests/SpectralBilateralTest.cpp",
   "$_tests/SpectralBlurParityTest.cpp",
   "$_tests/SpectralErrorModeTest.cpp",

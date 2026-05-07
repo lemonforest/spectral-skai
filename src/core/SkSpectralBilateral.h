@@ -39,6 +39,9 @@
 
 #include "include/core/SkPoint.h"
 
+#include <cstddef>
+#include <cstdint>
+
 class SkMask;
 class SkMaskBuilder;
 
@@ -50,5 +53,37 @@ SkIPoint SkSpectralBilateralBlurA8(double sigmaSpatial,
                                    double sigmaRange,
                                    const SkMask& src,
                                    SkMaskBuilder* dst);
+
+// True 4-channel bilateral on packed RGBA pixels (kRGBA_8888 / kBGRA_8888 /
+// kN32 — anything with one byte per channel). Joint similarity across all
+// four channels:
+//
+//   W_ij = exp(-||p_i - p_j||² / 2 σ_range²)
+//
+// where ||p_i - p_j||² = Σ_c (c_i - c_j)² over R, G, B, A. The same scalar
+// W_ij weights the diffusion of every channel — adjacent pixels differing
+// jointly across multiple channels diffuse less than pixels matching closely.
+//
+// Boundary condition: Neumann (off-image neighbour replaced by self), so
+// boundary pixels are mass-conserving and don't darken. This differs from
+// the A8 mask-filter convention (Dirichlet) — for an image filter Neumann is
+// the natural choice since "outside the image" is undefined rather than zero.
+//
+// Operates in place on the buffer when src == dst is acceptable; the
+// implementation uses a scratch buffer internally for ping-pong, so callers
+// don't need to pre-allocate.
+//
+// Pixel layout: assumes 4-byte-per-pixel packed format. The same scalar
+// weight is applied per channel, so endianness of the (R, G, B, A) ordering
+// doesn't matter for the *operator* — but the alpha channel is treated like
+// any other channel here, so callers using premultiplied alpha should
+// unpremultiply before calling and re-premultiply after.
+//
+// rowBytes is in bytes (a row of W pixels occupies 4·W bytes minimum).
+void SkSpectralBilateralBlurRGBA8888(int W, int H,
+                                     const uint8_t* src, size_t srcRowBytes,
+                                     uint8_t* dst,       size_t dstRowBytes,
+                                     double sigmaSpatial,
+                                     double sigmaRange);
 
 #endif

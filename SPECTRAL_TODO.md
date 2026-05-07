@@ -229,6 +229,15 @@ framework's adaptive-Kuramoto language.
       Image filter that takes an RGBA image and returns RGBA. Uses
       Phase-9 BIP joint-similarity across channels (the deferred BIP
       variant from above). Multi-dim Gaussian as the parity reference.
+      *Phase 1 landed:* `SkSpectralBilateralBlurRGBA8888` primitive +
+      validation tests (flat-region invariance, colour-edge
+      preservation 255→255 at σ_range=16, Gaussian-limit smear
+      255→27). Sub-items below.
+      - [x] **Phase 1: ARGB32 primitive with multi-dim Gaussian.**
+            See SPECTRAL_PROGRESS.md §11.1.
+      - [ ] **Phase 2: Phase-9 BIP variant + comparison.**
+      - [ ] **Phase 3: `SkImageFilters::SpectralBilateral` public API.**
+      - [ ] **Phase 4: Canvas integration test.**
 - [ ] **`SkBilateralImageFilter`** — image-filter equivalent for use
       via `SkImageFilters` and the GPU pipeline. Larger surface; defer
       until the mask-filter path proves out.

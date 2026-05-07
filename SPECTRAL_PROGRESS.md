@@ -852,3 +852,72 @@ channels jointly — true RGBA bilateral with cross-channel similarity —
 belongs in the image-filter pipeline (`SkBilateralImageFilter`,
 tracked as Tier 9.b in the TODO). That's where the deferred
 Phase-9 BIP variant from §8.3 will earn its keep.
+
+## 11. Tier 9.b — true 4-channel bilateral image filter (in progress)
+
+The mask-filter bilateral (Tier 3.9) extracts alpha and operates on
+single-channel coverage. The image-filter bilateral works directly on
+RGBA color images with **joint similarity across all four channels**:
+
+  W_ij = exp(-||p_i - p_j||² / 2 σ_range²)
+
+where `||p_i − p_j||² = Σ_c (c_i − c_j)²` over R, G, B, A. The same
+scalar weight gates the diffusion of every channel, so pixels that
+differ jointly across multiple channels (e.g., across a colour edge
+where R drops AND B rises) get a tiny weight even if any individual
+channel difference looks moderate. This is the natural home for the
+Phase-9 BIP encoding (binding R/G/B/A atoms gives an integer-ALU
+joint-similarity metric that mirrors this), to be added in phase 2.
+
+### 11.1 Phase 1 — primitive (`SkSpectralBilateralBlurRGBA8888`)
+
+Landed in this commit. Forward Euler at Δt = 1/4 on the 4-neighbour
+lattice, identical algorithmic structure to the A8 case but with:
+
+- 4-channel pixel state — joint-similarity weight computed per pixel
+  pair from the squared distance across all four channels;
+- per-channel flux accumulation — same scalar weight, different
+  channel deltas;
+- **Neumann BC** (off-image neighbour replaced by self) instead of
+  the A8 mask-filter's Dirichlet (off-image = 0). Image filters
+  operate on finite tiles where "outside the image" is undefined
+  rather than zero, so Neumann is the right convention.
+
+API: takes raw `(W, H, src, srcRowBytes, dst, dstRowBytes,
+sigmaSpatial, sigmaRange)` for use both directly (test scaffolding)
+and as the engine inside the eventual `SkImageFilter` wrapper.
+
+Three validation tests in `tests/SpectralBilateralRGBA8888Test.cpp`:
+
+| Test | What it checks | Result |
+|---|---|---|
+| `SpectralBilateralRGBA_FlatRegion` | uniform `(100, 150, 200, 255)` invariant | drift = 0 |
+| `SpectralBilateralRGBA_ColorEdgePreserved` | vertical step from solid red to solid blue, σ_spatial=4, σ_range=16 | red-channel step **255 → 255** (perfect preservation) |
+| `SpectralBilateralRGBA_GaussianLimitSmearsEdge` | same edge, σ_range=1e6 (operator → plain heat equation) | red-channel step **255 → 27** (smears as expected) |
+
+The headline number is the same shape as the A8 bilateral's: when
+joint similarity correctly identifies the edge (both halves differ
+across channels), the diffusion stalls at the seam and the edge is
+preserved pixel-exactly. When the range kernel is forced to ~1
+everywhere, the same code degenerates to plain heat equation and
+smears the edge predictably.
+
+### 11.2 Phase 2 — Phase-9 BIP variant *(next)*
+
+Replace the multi-dim Gaussian range kernel with the framework-native
+BIP joint similarity:
+  - bind R/G/B/A atoms via `SkPhase9RollBind` per pixel,
+  - compute `SkPhase9AcuteCount` between paired pixels,
+  - W_ij = AcuteCount / D.
+
+Compare against the Gaussian variant on the same colour-edge tests.
+Document whether the BIP encoding *moves the residual* (the framework's
+"patch shrinks residual" criterion). If yes — keep it as the primary
+kernel. If no — note as `[-]` and keep Gaussian.
+
+### 11.3 Phase 3 — public `SkImageFilter` wrapper *(after)*
+
+`SkImageFilters::SpectralBilateral(...)` returning `sk_sp<SkImageFilter>`,
+following the `SkBlurImageFilter` pattern. Subclass `SkImageFilter_Base`,
+implement `onFilterImage`, route input pixmap through the primitive,
+wrap result. Public reachability via `SkPaint::setImageFilter(...)`.
