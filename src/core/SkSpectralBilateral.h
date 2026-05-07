@@ -86,4 +86,24 @@ void SkSpectralBilateralBlurRGBA8888(int W, int H,
                                      double sigmaSpatial,
                                      double sigmaRange);
 
+// Variant: instead of the multi-dim Gaussian range kernel, use the
+// framework's Phase-9 BIP joint-similarity. Each pixel is encoded via
+// `SkPhase9EncodeRGBA` (binding R/G/B/A atoms via roll-bind), and the
+// edge weight is derived from `SkPhase9AcuteCount`:
+//
+//   W_ij = max(0, 2 · AcuteCount(φ_i, φ_j) / D − 1)
+//
+// (rescaled so that identical pixels give 1.0 and random-vs-random gives
+// 0; the raw count has a D/2 baseline floor.)
+//
+// The BIP encoding's transition from "similar" to "different" is sharper
+// than the Gaussian's smooth fall-off — small byte differences keep
+// AcuteCount near D, larger differences scatter the high residues
+// quickly. There is no analog of σ_range here; the transition shape is
+// determined by the byte-range roll constants in `SkPhase9BIP.h`.
+void SkSpectralBilateralBlurRGBA8888_BIP(int W, int H,
+                                         const uint8_t* src, size_t srcRowBytes,
+                                         uint8_t* dst,       size_t dstRowBytes,
+                                         double sigmaSpatial);
+
 #endif

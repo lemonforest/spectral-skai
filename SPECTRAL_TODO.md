@@ -235,7 +235,19 @@ framework's adaptive-Kuramoto language.
       255→27). Sub-items below.
       - [x] **Phase 1: ARGB32 primitive with multi-dim Gaussian.**
             See SPECTRAL_PROGRESS.md §11.1.
-      - [ ] **Phase 2: Phase-9 BIP variant + comparison.**
+      - [-] **Phase 2: Phase-9 BIP variant.** Implemented and measured:
+            *the BIP joint-similarity smears the colour edge (red-step
+            255→26) where the Gaussian variant preserves it perfectly
+            (255→255).* The (2^24+1, 2^16+1) roll constants happen to
+            map byte differences of 255 onto phase shifts that land in
+            the acute region of the cycle, so AcuteCount stays high
+            and weights don't drop. Different multipliers might fix
+            it, but the Gaussian already has zero residual to shrink
+            on this metric. Per "patch shrinks residual": *tested and
+            rejected for this domain*. Implementation kept in source
+            (`SkSpectralBilateralBlurRGBA8888_BIP`) as substrate for
+            future work and as a record of the investigation. Details
+            in SPECTRAL_PROGRESS.md §11.2.
       - [ ] **Phase 3: `SkImageFilters::SpectralBilateral` public API.**
       - [ ] **Phase 4: Canvas integration test.**
 - [ ] **`SkBilateralImageFilter`** — image-filter equivalent for use

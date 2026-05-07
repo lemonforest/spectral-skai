@@ -15,6 +15,7 @@
 #include "include/private/base/SkTemplates.h"
 #include "include/private/base/SkTo.h"
 #include "src/core/SkMask.h"
+#include "src/core/SkPhase9BIP.h"
 
 #include <algorithm>
 #include <cmath>
@@ -291,5 +292,127 @@ void SkSpectralBilateralBlurRGBA8888(int W, int H,
         std::memcpy(dst + y * dstRowBytes,
                     a + y * stride,
                     SkToSizeT(W) * 4);
+    }
+}
+
+// ============================================================================
+// Phase-9 BIP variant of the RGBA bilateral.
+// ============================================================================
+
+namespace {
+
+// Encode every pixel into a SkPhase9 vector once per pass. The encoding is
+// deterministic per (R, G, B, A) so an LRU could in principle help, but
+// for now we re-encode each pixel-pair access during the pass.
+//
+// AcuteCount-derived weight, rescaled so identical pixels give 1 and
+// random-vs-random gives 0:  W = max(0, 2·acute/D − 1).
+inline double bip_weight(const SkPhase9& a, const SkPhase9& b) {
+    const int acute = SkPhase9AcuteCount(a, b);
+    constexpr double kInvD = 1.0 / static_cast<double>(kSkPhase9D);
+    const double w = 2.0 * acute * kInvD - 1.0;
+    return w > 0.0 ? w : 0.0;
+}
+
+void bilateral_rgba_pass_bip(int W, int H,
+                              const uint8_t* src, size_t srcStride,
+                              uint8_t* dst, size_t dstStride) {
+    constexpr double kDeltaT = 0.25;
+    SkASSERT(src && dst && src != dst);
+    SkASSERT(W > 0 && H > 0);
+
+    // Pre-encode every pixel into a SkPhase9 plane. One encode per pixel
+    // per pass; AcuteCount per pixel pair (4 per interior pixel) is then
+    // an integer-only loop.
+    skia_private::AutoTMalloc<SkPhase9> phi(SkToSizeT(W) * SkToSizeT(H));
+    for (int y = 0; y < H; ++y) {
+        const uint8_t* sRow = src + y * srcStride;
+        for (int x = 0; x < W; ++x) {
+            const uint8_t* p = sRow + x * 4;
+            SkPhase9EncodeRGBA(&phi[y * W + x], p[0], p[1], p[2], p[3]);
+        }
+    }
+
+    for (int y = 0; y < H; ++y) {
+        const uint8_t* sRow = src + y * srcStride;
+        const SkPhase9* phiRow = phi.get() + y * W;
+        const SkPhase9* phiUp  = (y > 0)     ? phi.get() + (y - 1) * W : phiRow;
+        const SkPhase9* phiDn  = (y < H - 1) ? phi.get() + (y + 1) * W : phiRow;
+        const uint8_t*  sUp    = (y > 0)     ? src + (y - 1) * srcStride : sRow;
+        const uint8_t*  sDn    = (y < H - 1) ? src + (y + 1) * srcStride : sRow;
+        uint8_t*        dRow   = dst + y * dstStride;
+
+        for (int x = 0; x < W; ++x) {
+            const uint8_t* pi = sRow + x * 4;
+            const uint8_t* pU = sUp  + x * 4;
+            const uint8_t* pD = sDn  + x * 4;
+            const uint8_t* pL = (x > 0)     ? sRow + (x - 1) * 4 : pi;
+            const uint8_t* pR = (x < W - 1) ? sRow + (x + 1) * 4 : pi;
+
+            const SkPhase9& phiI  = phiRow[x];
+            const SkPhase9& phiUpx = phiUp[x];
+            const SkPhase9& phiDnx = phiDn[x];
+            const SkPhase9& phiLf = (x > 0)     ? phiRow[x - 1] : phiI;
+            const SkPhase9& phiRt = (x < W - 1) ? phiRow[x + 1] : phiI;
+
+            const double wU = bip_weight(phiUpx, phiI);
+            const double wD = bip_weight(phiDnx, phiI);
+            const double wL = bip_weight(phiLf,  phiI);
+            const double wR = bip_weight(phiRt,  phiI);
+
+            auto chFlux = [&](int ci, int cU, int cD, int cL, int cR) {
+                return wU * (cU - ci) + wD * (cD - ci)
+                     + wL * (cL - ci) + wR * (cR - ci);
+            };
+            const double fR = chFlux(pi[0], pU[0], pD[0], pL[0], pR[0]);
+            const double fG = chFlux(pi[1], pU[1], pD[1], pL[1], pR[1]);
+            const double fB = chFlux(pi[2], pU[2], pD[2], pL[2], pR[2]);
+            const double fA = chFlux(pi[3], pU[3], pD[3], pL[3], pR[3]);
+
+            auto clamp_round = [](double v) -> uint8_t {
+                const double r = std::round(v);
+                return r < 0.0 ? 0 : r > 255.0 ? 255 : static_cast<uint8_t>(r);
+            };
+            uint8_t* d = dRow + x * 4;
+            d[0] = clamp_round(pi[0] + kDeltaT * fR);
+            d[1] = clamp_round(pi[1] + kDeltaT * fG);
+            d[2] = clamp_round(pi[2] + kDeltaT * fB);
+            d[3] = clamp_round(pi[3] + kDeltaT * fA);
+        }
+    }
+}
+
+}  // namespace
+
+void SkSpectralBilateralBlurRGBA8888_BIP(int W, int H,
+                                          const uint8_t* src, size_t srcRowBytes,
+                                          uint8_t* dst,       size_t dstRowBytes,
+                                          double sigmaSpatial) {
+    SkASSERT(src && dst);
+    SkASSERT(W > 0 && H > 0);
+    SkASSERT(sigmaSpatial > 0);
+    SkASSERT(srcRowBytes >= SkToSizeT(W) * 4);
+    SkASSERT(dstRowBytes >= SkToSizeT(W) * 4);
+
+    const int    passes = passes_for_sigma_rgba(sigmaSpatial);
+    const size_t bytes  = SkToSizeT(W) * 4 * SkToSizeT(H);
+
+    skia_private::AutoTMalloc<uint8_t> bufA(bytes);
+    skia_private::AutoTMalloc<uint8_t> bufB(bytes);
+    for (int y = 0; y < H; ++y) {
+        std::memcpy(bufA.get() + y * SkToSizeT(W) * 4,
+                    src + y * srcRowBytes,
+                    SkToSizeT(W) * 4);
+    }
+    uint8_t* a = bufA.get();
+    uint8_t* b = bufB.get();
+    const size_t stride = SkToSizeT(W) * 4;
+
+    for (int p = 0; p < passes; ++p) {
+        bilateral_rgba_pass_bip(W, H, a, stride, b, stride);
+        std::swap(a, b);
+    }
+    for (int y = 0; y < H; ++y) {
+        std::memcpy(dst + y * dstRowBytes, a + y * stride, SkToSizeT(W) * 4);
     }
 }

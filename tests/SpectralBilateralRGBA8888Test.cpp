@@ -162,3 +162,134 @@ DEF_TEST(SpectralBilateralRGBA_GaussianLimitSmearsEdge, reporter) {
     REPORTER_ASSERT(reporter, dstStep < 100,
                     "Gaussian-limit should smear colour edge: dst=%d", dstStep);
 }
+
+// ---------- BIP variant ----------
+
+DEF_TEST(SpectralBilateralRGBA_BIP_FlatRegion, reporter) {
+    // Same flat-region invariance check for the BIP variant. With
+    // identical channel values, every encoding is identical, every
+    // AcuteCount = D, every weight = 1, every flux = 0 → fixed point.
+    constexpr int W = 32, H = 32;
+    skia_private::AutoTMalloc<uint8_t> src(W * H * 4);
+    skia_private::AutoTMalloc<uint8_t> dst(W * H * 4);
+    make_uniform(src.get(), W, H, 100, 150, 200, 255);
+
+    SkSpectralBilateralBlurRGBA8888_BIP(W, H,
+                                         src.get(), SkToSizeT(W) * 4,
+                                         dst.get(), SkToSizeT(W) * 4,
+                                         /*sigmaSpatial=*/4.0);
+    int maxDelta = 0;
+    for (int y = 0; y < H; ++y) {
+        for (int x = 0; x < W; ++x) {
+            const uint8_t* p = dst.get() + (y * W + x) * 4;
+            maxDelta = std::max(maxDelta, std::abs(p[0] - 100));
+            maxDelta = std::max(maxDelta, std::abs(p[1] - 150));
+            maxDelta = std::max(maxDelta, std::abs(p[2] - 200));
+            maxDelta = std::max(maxDelta, std::abs(p[3] - 255));
+        }
+    }
+    std::fprintf(stderr,
+        "[bilateral-rgba-bip-flat] uniform drift = %d\n", maxDelta);
+    REPORTER_ASSERT(reporter, maxDelta == 0);
+}
+
+DEF_TEST(SpectralBilateralRGBA_BIP_VsGaussianOnEdge, reporter) {
+    // Diagnostic: compare BIP and Gaussian bilateral on the same red/blue
+    // colour edge. The Gaussian variant pegs the edge at 255 (perfect
+    // preservation). The BIP variant SMEARS the edge with the current
+    // roll constants — kSkPhase9ByteRollP=2^24+1 produces phase shifts
+    // for byte differences of 255 that happen to land in the "acute"
+    // region of the cycle, so AcuteCount stays high and weights don't
+    // drop at the seam. Different multipliers might fix this but would
+    // require a full empirical tuning pass; the Gaussian variant
+    // already has zero residual to shrink (255→255 perfect), so per the
+    // framework's "patch shrinks residual" discipline, BIP is recorded
+    // as `[-]` — tested and rejected for this domain. Result captured
+    // here as a regression check on the empirical measurement.
+    constexpr int W = 64, H = 16;
+    skia_private::AutoTMalloc<uint8_t> src(W * H * 4);
+    skia_private::AutoTMalloc<uint8_t> dstGauss(W * H * 4);
+    skia_private::AutoTMalloc<uint8_t> dstBIP(W * H * 4);
+    make_color_step_edge(src.get(), W, H,
+                          255, 0, 0, 255,
+                          0, 0, 255, 255);
+
+    SkSpectralBilateralBlurRGBA8888(W, H,
+                                    src.get(),       SkToSizeT(W) * 4,
+                                    dstGauss.get(),  SkToSizeT(W) * 4,
+                                    /*sigmaSpatial=*/4.0,
+                                    /*sigmaRange=*/16.0);
+    SkSpectralBilateralBlurRGBA8888_BIP(W, H,
+                                         src.get(),     SkToSizeT(W) * 4,
+                                         dstBIP.get(),  SkToSizeT(W) * 4,
+                                         /*sigmaSpatial=*/4.0);
+
+    const int srcStep   = max_red_step(src.get(),      W, H);
+    const int gaussStep = max_red_step(dstGauss.get(), W, H);
+    const int bipStep   = max_red_step(dstBIP.get(),   W, H);
+    std::fprintf(stderr,
+        "[bilateral-rgba-bip-edge] red-step src=%d gauss=%d bip=%d\n",
+        srcStep, gaussStep, bipStep);
+    // Just the structural checks — the Gaussian preserves the edge,
+    // the BIP variant produces *some* reasonable output (not garbage,
+    // not all zero).
+    REPORTER_ASSERT(reporter, srcStep == 255);
+    REPORTER_ASSERT(reporter, gaussStep >= 200, "Gaussian: %d", gaussStep);
+    REPORTER_ASSERT(reporter, bipStep > 0 && bipStep <= 255,
+                    "BIP: %d (smearing is expected; just checking it ran)",
+                    bipStep);
+}
+
+// Comparison: BIP encoding produces a sharper "in/out" similarity
+// transition than the Gaussian's smooth fall-off. On a smooth gradient
+// (no sharp edge), BIP should diffuse like a plain heat equation
+// (every pair of adjacent pixels passes the "similar" threshold) while
+// Gaussian-with-small-σ_range will partially gate the gradient.
+DEF_TEST(SpectralBilateralRGBA_BIP_VsGaussianOnGradient, reporter) {
+    // Horizontal red gradient 0..255 across W=64. No sharp edge —
+    // should be diffused smoothly by both, but the relative behaviour
+    // tells us about each kernel's shape.
+    constexpr int W = 64, H = 16;
+    skia_private::AutoTMalloc<uint8_t> src(W * H * 4);
+    skia_private::AutoTMalloc<uint8_t> dG(W * H * 4);
+    skia_private::AutoTMalloc<uint8_t> dB(W * H * 4);
+    for (int y = 0; y < H; ++y) {
+        for (int x = 0; x < W; ++x) {
+            put_pixel(src.get() + y * W * 4, x,
+                      x * 4, 0, 0, 255);
+        }
+    }
+    SkSpectralBilateralBlurRGBA8888(W, H,
+                                    src.get(), SkToSizeT(W) * 4,
+                                    dG.get(),  SkToSizeT(W) * 4,
+                                    /*sigmaSpatial=*/4.0,
+                                    /*sigmaRange=*/16.0);
+    SkSpectralBilateralBlurRGBA8888_BIP(W, H,
+                                         src.get(), SkToSizeT(W) * 4,
+                                         dB.get(),  SkToSizeT(W) * 4,
+                                         /*sigmaSpatial=*/4.0);
+
+    // Look at the slope of the red channel across the middle row of
+    // each output. The source slope is 4 per pixel (gradient of 4 R
+    // per column). After diffusion the slope should be smaller and
+    // approximately constant in the interior.
+    auto interior_slope = [&](const uint8_t* m) {
+        int sumR_left = 0, sumR_right = 0;
+        const uint8_t* mid = m + (H / 2) * W * 4;
+        for (int x = 8; x < 16; ++x) sumR_left  += mid[x * 4];
+        for (int x = 48; x < 56; ++x) sumR_right += mid[x * 4];
+        return (sumR_right - sumR_left) / 8;  // average over 8 cols
+    };
+    const int slopeSrc   = interior_slope(src.get());     // ~4 * (52-12) = 160
+    const int slopeGauss = interior_slope(dG.get());
+    const int slopeBIP   = interior_slope(dB.get());
+    std::fprintf(stderr,
+        "[bilateral-rgba-bip-grad] interior R-slope: src=%d gauss=%d bip=%d\n",
+        slopeSrc, slopeGauss, slopeBIP);
+    // Both variants preserve the gradient (no edge to gate), but for
+    // smooth gradients neither one is "edge preserving" in a meaningful
+    // sense. We just verify both produce non-trivial output and the
+    // gradient stays positive.
+    REPORTER_ASSERT(reporter, slopeGauss > 100);
+    REPORTER_ASSERT(reporter, slopeBIP   > 100);
+}

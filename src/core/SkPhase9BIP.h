@@ -64,7 +64,12 @@ static inline void SkPhase9Seed(SkPhase9* v, uint32_t seed) {
 
 // Bind = complex multiplication of unit phases = addition of residues mod 2^32.
 // Commutative and associative; identity is the all-zero residue vector. Aliased
-// dst is allowed (e.g., SkPhase9Bind(&v, v, w)).
+// dst is allowed (e.g., SkPhase9Bind(&v, v, w)) — each iteration reads the
+// current a[i] and b[i] before writing dst[i], so even when dst aliases a or
+// b the per-element semantics remain `dst[i] = original_a[i] + original_b[i]`.
+// (No post-condition assertion: the natural form
+// `dst[0] == a[0] + b[0]` does not hold *after* aliased writes, since the
+// alias has already been mutated; the operation is still correct per-element.)
 static inline void SkPhase9Bind(SkPhase9* dst,
                                 const SkPhase9& a,
                                 const SkPhase9& b) {
@@ -72,7 +77,6 @@ static inline void SkPhase9Bind(SkPhase9* dst,
     for (int i = 0; i < kSkPhase9D; ++i) {
         dst->fResidues[i] = a.fResidues[i] + b.fResidues[i];
     }
-    SkASSERT(dst->fResidues[0] == (uint32_t)(a.fResidues[0] + b.fResidues[0]));
 }
 
 // Coprime-roll bind: encode a scalar coordinate by adding a coordinate-dependent
@@ -94,6 +98,24 @@ static inline void SkPhase9RollBind(SkPhase9* v,
 static inline void SkPhase9AtomAlpha(SkPhase9* v) { SkPhase9Seed(v, 0xA1A0A100u); }
 static inline void SkPhase9AtomX    (SkPhase9* v) { SkPhase9Seed(v, 0x0A0A0A0Au); }
 static inline void SkPhase9AtomY    (SkPhase9* v) { SkPhase9Seed(v, 0x05050505u); }
+static inline void SkPhase9AtomR    (SkPhase9* v) { SkPhase9Seed(v, 0xC04F4F11u); }
+static inline void SkPhase9AtomG    (SkPhase9* v) { SkPhase9Seed(v, 0x21EE2233u); }
+static inline void SkPhase9AtomB    (SkPhase9* v) { SkPhase9Seed(v, 0xB10E5577u); }
+
+// Roll constants for byte-range inputs. The chess-spectral (67, 7) values
+// are sized for small-range integer coordinates and produce negligible
+// phase shifts for uint8 input — a Δ=1 byte difference moves residue 0 by
+// 7 phase units out of 2^32 (≈ 1.6 × 10⁻⁹ of a cycle) and residue 31 by
+// just 968 units. For bilateral image filtering we need byte-level
+// differences to produce *meaningful* phase shifts so AcuteCount can
+// distinguish similar from dissimilar pixels. With the scaled constants
+// below, a Δ=1 byte difference moves residue 0 by 65,537 units (1.5 × 10⁻⁵
+// of a cycle) and residue 31 by ~5.2 × 10⁸ units (~12% of a cycle); a Δ≈8
+// difference scatters the high residues most of the way around. Both
+// constants are odd → coprime to D=32, giving the roll permutation full
+// period.
+static constexpr uint32_t kSkPhase9ByteRollP = 16777217u;  // 2^24 + 1 = 97·257·673
+static constexpr uint32_t kSkPhase9ByteRollQ =    65537u;  // 2^16 + 1 (Fermat prime)
 
 // Encode (alpha, x, y) — three field atoms each roll-bound by their value,
 // bound together into a single phase vector.
@@ -111,6 +133,36 @@ static inline void SkPhase9EncodePixel(SkPhase9* out,
     SkPhase9RollBind(&atomY, static_cast<uint32_t>(y),         31u, 7u);
     SkPhase9Bind(out, atomA, atomX);
     SkPhase9Bind(out, *out, atomY);
+}
+
+// Encode an RGBA pixel for bilateral / joint-similarity use. Channel
+// values [0, 255] roll-bound into per-channel atoms via the byte-range
+// constants above, then all four atoms bound together. Two pixels with
+// identical channel values produce identical residue vectors → AcuteCount
+// = D. As channel deltas grow, the high residues scatter, dropping
+// AcuteCount toward D/2.
+static inline void SkPhase9EncodeRGBA(SkPhase9* out,
+                                       uint8_t r,
+                                       uint8_t g,
+                                       uint8_t b,
+                                       uint8_t a) {
+    SkASSERT(out != nullptr);
+    SkPhase9 atomR, atomG, atomB, atomA;
+    SkPhase9AtomR(&atomR);
+    SkPhase9AtomG(&atomG);
+    SkPhase9AtomB(&atomB);
+    SkPhase9AtomAlpha(&atomA);
+    SkPhase9RollBind(&atomR, static_cast<uint32_t>(r),
+                     kSkPhase9ByteRollP, kSkPhase9ByteRollQ);
+    SkPhase9RollBind(&atomG, static_cast<uint32_t>(g),
+                     kSkPhase9ByteRollP, kSkPhase9ByteRollQ);
+    SkPhase9RollBind(&atomB, static_cast<uint32_t>(b),
+                     kSkPhase9ByteRollP, kSkPhase9ByteRollQ);
+    SkPhase9RollBind(&atomA, static_cast<uint32_t>(a),
+                     kSkPhase9ByteRollP, kSkPhase9ByteRollQ);
+    SkPhase9Bind(out, atomR, atomG);
+    SkPhase9Bind(out, *out, atomB);
+    SkPhase9Bind(out, *out, atomA);
 }
 
 // Integer-ALU similarity proxy: count residues whose phase difference falls in

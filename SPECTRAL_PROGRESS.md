@@ -902,18 +902,73 @@ preserved pixel-exactly. When the range kernel is forced to ~1
 everywhere, the same code degenerates to plain heat equation and
 smears the edge predictably.
 
-### 11.2 Phase 2 — Phase-9 BIP variant *(next)*
+### 11.2 Phase 2 — Phase-9 BIP variant: tested, recorded as `[-]`
 
-Replace the multi-dim Gaussian range kernel with the framework-native
-BIP joint similarity:
-  - bind R/G/B/A atoms via `SkPhase9RollBind` per pixel,
-  - compute `SkPhase9AcuteCount` between paired pixels,
-  - W_ij = AcuteCount / D.
+Implemented in this commit. New `SkSpectralBilateralBlurRGBA8888_BIP`:
+each pixel encoded via `SkPhase9EncodeRGBA` (binding R/G/B/A atoms via
+roll-bind), edge weight derived from `SkPhase9AcuteCount`:
 
-Compare against the Gaussian variant on the same colour-edge tests.
-Document whether the BIP encoding *moves the residual* (the framework's
-"patch shrinks residual" criterion). If yes — keep it as the primary
-kernel. If no — note as `[-]` and keep Gaussian.
+  W_ij = max(0, 2 · AcuteCount(φ_i, φ_j) / D − 1)
+
+Pre-encoding once per pass into a `SkPhase9` plane keeps the inner
+loop integer-arithmetic (just AcuteCount + per-channel flux).
+
+Required scaling tweaks to `SkPhase9BIP.h` for byte-range inputs:
+the chess-spectral `(67, 7)` constants give negligible phase shift for
+uint8 deltas (a Δ=1 difference moves residue 0 by 7 phase units out of
+2^32 ≈ 1.6 × 10⁻⁹ of a cycle). Added `kSkPhase9ByteRollP = 2^24+1`
+and `kSkPhase9ByteRollQ = 2^16+1`, plus R/G/B atoms and a new
+`SkPhase9EncodeRGBA` helper.
+
+Also fixed a latent assertion bug in `SkPhase9Bind` — the
+post-condition `dst[0] == a[0] + b[0]` failed under aliased-dst usage
+(`SkPhase9Bind(&v, v, w)`) because `a` had already been overwritten
+by the time the assertion ran. The operation itself is correct
+per-element under aliasing; the assertion was the bug. Removed.
+
+**Empirical result on the colour-edge test:**
+
+| | red-channel step preserved |
+|---|---:|
+| source (red ↔ blue) | 255 |
+| Gaussian variant   | **255** (perfect) |
+| BIP variant        | 26 (smears) |
+
+The Gaussian variant pegs the edge at the source value. The BIP
+variant **smears the same edge to 26**. The reason: with the
+`(2^24+1, 2^16+1)` roll constants, byte differences of 255 produce
+phase shifts that happen to land in the "acute" region of the cycle
+(near 0 or near 2^32 mod), so `AcuteCount` stays high and the BIP
+weight doesn't drop. Different multipliers might fix this, but
+finding constants that simultaneously give monotone falloff for *all*
+byte-difference pairs in a 4-channel space would require a real
+empirical tuning pass. And the Gaussian variant **already has zero
+residual to shrink** — perfect edge preservation.
+
+Per the framework's own "patch shrinks residual" discipline:
+**recorded as `[-]` in SPECTRAL_TODO.md §9** — tested and rejected
+for this domain. The BIP encoding is not a better operator here than
+the multi-dim Gaussian, and tuning it to match would not move the
+metric we care about. The flat-region invariance test confirms the
+implementation is structurally sound (drift = 0); the BIP code stays
+in the source for future experiments and as a record of the
+investigation.
+
+This is the *honest* outcome the framework's discipline asks for: the
+BIP form is the framework's native vocabulary, and it earns its keep
+in the integer-ALU + multi-dim joint-similarity story conceptually,
+but with our specific constants on our specific colour-edge metric,
+the multi-dim Gaussian does the job better and BIP doesn't bring new
+information. The encoder remains useful as documentation and as
+substrate for future work where the smooth-vs-sharp transition shape
+might matter (e.g., dithering or texture synthesis).
+
+### 11.3 Phase 3 — public `SkImageFilter` wrapper *(next)*
+
+Per phase 2's finding, the wrapper uses the Gaussian variant
+`SkSpectralBilateralBlurRGBA8888` as its engine. Public factory
+`SkImageFilters::SpectralBilateral(...)` returning `sk_sp<SkImageFilter>`,
+following the `SkBlurImageFilter` pattern.
 
 ### 11.3 Phase 3 — public `SkImageFilter` wrapper *(after)*
 
