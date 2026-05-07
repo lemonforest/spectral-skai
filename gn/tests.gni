@@ -27,6 +27,7 @@ tests_sources = [
   "$_tests/LatticeDCTTest.cpp",
   "$_tests/SkBilateralMaskFilterTest.cpp",
   "$_tests/SkSpectralNoiseShaderTest.cpp",
+  "$_tests/SpectralAnisotropicTest.cpp",
   "$_tests/SpectralBilateralTest.cpp",
   "$_tests/SpectralBlurParityTest.cpp",
   "$_tests/SpectralErrorModeTest.cpp",

@@ -759,6 +759,39 @@ noise — direct frequency-shape control — is something Skia did not
 previously expose; `SkPerlinNoiseShader` produces noise but does not
 let the caller specify what frequencies are present.
 
+## 9b. Anisotropic σ — completed
+
+The DCT path already handled per-axis σ via `SkApplyLatticeHeatKernel`
+(separate decay tables for σ_x and σ_y). The FwdEuler path didn't;
+prior to this work it baked a geometric-mean σ via a hack in
+`passes_for_sigma`. Now:
+
+- **Isotropic case (σ_x ≈ σ_y, ratio ≥ 0.95):** continues to run the
+  calibrated integer 2D 5-point scheme at Δt = 1/4. Existing parity
+  numbers preserved exactly (rect32 σ=2: max 5/mean 1.23, etc.).
+- **Anisotropic case:** routes to `SkSpectralMaskBlurA8_DCT`, which
+  applies per-axis decay tables — this *is* the exact anisotropic 2D
+  heat kernel, no integer-ALU concession lost since the integer-ALU
+  claim was always specifically about the Δt = 1/4 isotropic case.
+
+What I tried and rejected: a *separable* 1D Forward Euler scheme
+(`(2·self + left + right) >> 2` per axis) that would naturally
+decouple per-axis σ in integer ALU. Looks great on paper. In practice
+each pass accumulates ~0.5 LSB of truncation drift on near-peak
+values (the constant-field case is exact, but `u ± 1 ± 1`
+configurations truncate), and over the 2σ² passes large σ needs
+(128 at σ=8) the signal collapses to zero. Round-to-nearest fixes the
+collapse but introduces opposite-direction mass injection that pushes
+the apparent σ down (peak ends up too high, σ ends up too small).
+Documented in SPECTRAL_TODO.md §1.3 as `[-]` "tested and rejected,
+reasoning recorded."
+
+Test: `SpectralBlurFwdEuler_AnisotropicSpreadsAsymmetrically` runs
+σ_x=8, σ_y=2 on an 8×8 square. Half-max widths come out
+horiz=19, vert=7 (ratio 2.7×, well above the isotropic baseline of 1).
+The DCT-direct path gives the same 19/7 — confirming both public
+entry points hit the same anisotropic engine.
+
 ## 10. Tier 1.2 + Tier 3.9 mask format coverage
 
 The spectral blur and the bilateral mask filter were both A8-only

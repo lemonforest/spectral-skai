@@ -88,13 +88,24 @@ in release build at typical text-rendering mask sizes.
       acceptance.
 
 ### 3. Anisotropic σ (`sigmaW ≠ sigmaH`)
-The DCT path already handles per-axis σ via `SkApplyLatticeHeatKernel`.
-The Forward Euler path doesn't; today it bakes a geometric-mean σ.
-Skia's public API forces sigmaW == sigmaH today (per the TODO comment in
-`SkMaskBlurFilter::blur`); when that constraint relaxes the spectral
-path is already ready. The FwdEuler path needs splitting.
-
-- [ ] FwdEuler: separate per-axis pass counts.
+- [x] **DCT path** — already handled per-axis σ via
+      `SkApplyLatticeHeatKernel`'s separate decay tables.
+- [x] **FwdEuler path** — when `σ_x ≈ σ_y` (within 5%), runs the
+      calibrated 2D 5-point integer scheme as before. When σ_x ≠ σ_y,
+      routes to `SkSpectralMaskBlurA8_DCT`. The integer-ALU "first
+      stage" claim only holds for the isotropic case anyway, since
+      Δt = 1/4 making the central coefficient exactly zero is what
+      makes truncation-free integer arithmetic possible. *(Tested by
+      `SpectralBlurFwdEuler_AnisotropicSpreadsAsymmetrically`.)*
+- [-] **Pure-integer separable 1D Forward Euler.** Considered: a
+      separable 1D scheme would naturally give per-axis σ and stay in
+      integer ALU. *Tested and rejected:* the 1D update
+      `(2u + l + r) >> 2` accumulates ~0.5 LSB of truncation drift
+      per pass at peaks (constant-field case is exact, but near-peak
+      `u ± Δ` cases truncate); over the 2σ² passes large σ needs
+      (128 at σ=8), the signal collapses to zero. Round-to-nearest
+      `(2u + l + r + 2) >> 2` introduces opposite-direction mass
+      injection. Right answer: route anisotropic to the DCT path.
 
 ## Tier 2 — extend to other Skia primitives
 

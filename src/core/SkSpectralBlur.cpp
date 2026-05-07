@@ -26,9 +26,25 @@
 
 namespace {
 
-// One Forward Euler pass, interior row only (y in [1, h-2], w >= 2).
-// Update rule: u_new[y,x] = (up + down + left + right) / 4. SIMD over the
-// interior x range; scalar fix-ups at x=0 and x=w-1 (Dirichlet BC = 0).
+// 2D 5-point Forward Euler at Δt = 1/4:
+//   u_new[y,x] = (up + down + left + right) / 4
+// Calibrated against the continuous Gaussian — the operator the existing
+// parity test was tuned for. Central coefficient is exactly zero at
+// Δt = 1/4, so a constant field is preserved without rounding loss; this
+// is what makes the integer-ALU formulation viable at this Δt.
+//
+// Used when σ_x ≈ σ_y. For anisotropic σ the dispatcher routes to the
+// DCT path instead — see SkSpectralMaskBlurA8_FwdEuler. (A separable
+// 1D Forward Euler scheme is mathematically clean for anisotropy but
+// breaks down in integer arithmetic at the pass counts σ ≥ ~4 needs:
+// the central coefficient (2u + l + r) >> 2 with l ≈ r ≈ u-Δ accumulates
+// O(N · 1/2) LSBs of truncation drift over N passes, wiping the signal.
+// The DCT path doesn't have this problem because it operates on the
+// eigenbasis at full float precision.)
+//
+// Boundary condition: Dirichlet (off-grid → 0). Matches the DCT path.
+
+// 2D 5-point — interior row.
 void heat_row_interior(const uint8_t* upR,
                        const uint8_t* curR,
                        const uint8_t* downR,
@@ -36,10 +52,7 @@ void heat_row_interior(const uint8_t* upR,
                        int w) {
     SkASSERT(upR && curR && downR && dstR);
     SkASSERT(w >= 2);
-
-    // x=0: left neighbour is 0 (off-grid).
     dstR[0] = SkToU8((upR[0] + downR[0] + 0 + curR[1]) >> 2);
-
     int x = 1;
     for (; x + 16 <= w - 1; x += 16) {
         auto vU = skvx::cast<uint16_t>(skvx::byte16::Load(upR + x));
@@ -51,17 +64,11 @@ void heat_row_interior(const uint8_t* upR,
     for (; x < w - 1; ++x) {
         dstR[x] = SkToU8((upR[x] + downR[x] + curR[x - 1] + curR[x + 1]) >> 2);
     }
-
-    // x=w-1: right neighbour is 0 (off-grid).
     dstR[w - 1] = SkToU8((upR[w - 1] + downR[w - 1] + curR[w - 2] + 0) >> 2);
-    SkASSERT(x == w - 1);
 }
 
-// Boundary row: top (otherR == src+w) or bottom (otherR == src+(h-2)*w).
-// One out-of-grid neighbour is 0; the other is otherR. Scalar — boundary rows
-// are always fewer than interior rows, so the SIMD ROI is the interior loop.
 void heat_row_boundary(const uint8_t* curR,
-                       const uint8_t* otherR,   // nullptr ⇒ also off-grid
+                       const uint8_t* otherR,
                        uint8_t* dstR,
                        int w) {
     SkASSERT(curR && dstR);
@@ -74,27 +81,19 @@ void heat_row_boundary(const uint8_t* curR,
     }
 }
 
-// One full diffusion pass over the (w x h) grid. src must not alias dst.
-void heat_pass(const uint8_t* src, uint8_t* dst, int w, int h) {
+void heat_pass_2d(const uint8_t* src, uint8_t* dst, int w, int h) {
     SkASSERT(src && dst && src != dst);
     SkASSERT(w > 0 && h > 0);
-
-    if (h == 1) {
-        heat_row_boundary(src, nullptr, dst, w);
-        return;
-    }
+    if (h == 1) { heat_row_boundary(src, nullptr, dst, w); return; }
     if (w == 1) {
-        // Vertical strip: horizontal neighbours are always off-grid (0).
         for (int y = 0; y < h; ++y) {
             const int up   = (y > 0)     ? src[y - 1] : 0;
             const int down = (y < h - 1) ? src[y + 1] : 0;
             dst[y] = SkToU8((up + down) >> 2);
         }
-        SkASSERT(h > 0);
         return;
     }
-
-    heat_row_boundary(src, src + w, dst, w);                              // top
+    heat_row_boundary(src, src + w, dst, w);
     for (int y = 1; y < h - 1; ++y) {
         heat_row_interior(src + (y - 1) * w,
                           src + y * w,
@@ -102,19 +101,16 @@ void heat_pass(const uint8_t* src, uint8_t* dst, int w, int h) {
                           dst + y * w, w);
     }
     heat_row_boundary(src + (h - 1) * w, src + (h - 2) * w,
-                      dst + (h - 1) * w, w);                              // bottom
+                      dst + (h - 1) * w, w);
 }
 
-// Forward Euler at Δt = 1/4 → total diffusion time t = passes/4. Heat kernel
-// e^{-tL} matches Gaussian with σ² = 2t in the small-k limit, so for a target
-// σ we want passes = 2σ². Round up so we never under-blur the requested σ.
-int passes_for_sigma(double sigmaW, double sigmaH) {
-    SkASSERT(sigmaW >= 1.0 || sigmaH >= 1.0);
-    const double sigma  = std::sqrt(std::max(sigmaW, 1.0) * std::max(sigmaH, 1.0));
-    const int    passes = SkScalarCeilToInt(SkDoubleToScalar(2.0 * sigma * sigma));
-    SkASSERT(passes >= 1);
+int passes_for_sigma_2d(double sigma) {
+    SkASSERT(sigma >= 0);
+    const int passes = SkScalarCeilToInt(SkDoubleToScalar(2.0 * sigma * sigma));
     return std::max(passes, 1);
 }
+
+// (Anisotropic σ for FwdEuler routes to the DCT path; no 1D scheme here.)
 
 void blit_src_into_dst_center(const SkMask& src, SkMaskBuilder* dst,
                               int borderW, int borderH) {
@@ -180,14 +176,32 @@ SkIPoint SkSpectralMaskBlurA8_FwdEuler(double sigmaW,
         return {0, 0};
     }
 
-    const int    passes = passes_for_sigma(sigmaW, sigmaH);
-    const size_t N      = SkToSizeT(p.dstW) * SkToSizeT(p.dstH);
+    // Anisotropic σ in pure-integer Forward Euler is hostile: the
+    // separable 1D scheme that would naturally support it accumulates
+    // truncation drift over the 2σ² passes large σ needs and wipes
+    // the signal. The DCT path already supports anisotropic σ exactly
+    // via per-axis decay tables — route through it. We accept the
+    // FPU cost here; the integer-ALU "first stage" claim only applies
+    // to the isotropic case where Δt = 1/4 makes the central
+    // coefficient exactly zero.
+    const double sigmaMax = std::max(sigmaW, sigmaH);
+    const double sigmaMin = std::min(sigmaW, sigmaH);
+    const bool isotropic = sigmaMax <= 0 ||
+                           (sigmaMin / sigmaMax) >= 0.95;
+
+    if (!isotropic) {
+        return SkSpectralMaskBlurA8_DCT(sigmaW, sigmaH, src, dst);
+    }
+
+    const size_t N = SkToSizeT(p.dstW) * SkToSizeT(p.dstH);
     skia_private::AutoTMalloc<uint8_t> scratch(N);
     uint8_t* a = dst->image();
     uint8_t* b = scratch.get();
 
+    const double sigma = 0.5 * (sigmaW + sigmaH);
+    const int    passes = passes_for_sigma_2d(sigma);
     for (int pi = 0; pi < passes; ++pi) {
-        heat_pass(a, b, p.dstW, p.dstH);
+        heat_pass_2d(a, b, p.dstW, p.dstH);
         std::swap(a, b);
     }
     if (a != dst->image()) {
