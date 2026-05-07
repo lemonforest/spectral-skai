@@ -1007,9 +1007,65 @@ That closes Tier 9.b's first delivery: the new capability is public.
 The full SkImageFilter subclass with GPU pipeline integration is
 tracked as a separate item in `SPECTRAL_TODO.md` §9.
 
-### 11.3 Phase 3 — public `SkImageFilter` wrapper *(after)*
+## 12. Tier 5.13 — multi-backend parity scaffolding
 
-`SkImageFilters::SpectralBilateral(...)` returning `sk_sp<SkImageFilter>`,
-following the `SkBlurImageFilter` pattern. Subclass `SkImageFilter_Base`,
-implement `onFilterImage`, route input pixmap through the primitive,
-wrap result. Public reachability via `SkPaint::setImageFilter(...)`.
+The framework's "bip / c / fpu-ref" three-backend discipline (see
+`https://mlehaptics.readthedocs.io/en/latest/antikythera-maths/`) is
+the rule that every primitive ships with multiple implementations
+parity-tested against each other. We've been doing this implicitly —
+DCT vs FwdEuler vs continuous-Gaussian for blur, Gaussian vs BIP for
+bilateral, byte-identical-or-byte-close for everything. This commit
+formalizes it as a single shared header so every new primitive picks
+up the same vocabulary.
+
+`tests/SkSpectralParity.h` — single-header utility namespace with:
+
+- **Pattern generators** — `MakeUniformA8`, `MakeFilledRectA8`,
+  `MakeCenteredDiskA8`, `MakeCenteredSquareA8`, `MakeVerticalStepEdgeA8`,
+  `MakeUniformRGBA`, `MakeColorStepEdgeRGBA`. Eliminates the
+  `make_uniform`, `make_step_edge`, `make_centered_disk`, etc. duplicated
+  across every spectral test file.
+- **`ParityStats` + `CompareA8` / `CompareRGBA`** — uniform max-abs /
+  mean-abs reporting across A8 and RGBA. Replaces the per-test `Stats`
+  structs.
+- **Shape metrics** — `MaxHorizontalGradientA8`,
+  `MaxHorizontalGradientChannel(buf, w, h, channelOffset)`,
+  `MeanAbsNeighbourDiffA8`. Edge-sharpness for step-edge tests,
+  roughness for noise-shape tests.
+- **`LogParity(primitive, pattern, params, A, B, stats)`** — one
+  canonical `[parity:<primitive>]` log format for grep-friendly CI
+  output.
+
+Refactored `SpectralBilateralTest.cpp` and
+`SpectralBilateralRGBA8888Test.cpp` to use the helpers as
+demonstration. **Output is byte-identical to before** — the helpers
+are pure refactors of the existing test logic, not behavioural
+changes. The test files lose their per-file private utility namespaces;
+new tests written from this point on use the helpers directly.
+
+Convention: every new spectral primitive ships with at least two
+backends and a parity test using these helpers, per the framework's
+own discipline. The remaining test files
+(`SpectralBlurParityTest.cpp`, `SpectralFormatCoverageTest.cpp`,
+`SpectralAnisotropicTest.cpp`, `SpectralErrorModeTest.cpp`,
+`SpectralNoiseTest.cpp`, `SkBilateralImageTest.cpp`,
+`SkBilateralMaskFilterTest.cpp`, `SkSpectralNoiseShaderTest.cpp`)
+will be migrated incrementally as touched; not a forced sweep.
+
+### Backend mapping
+
+How our existing primitives map onto the framework's `bip / c /
+fpu-ref` triplet:
+
+| primitive | `bip` (integer-ALU) | `c` (direct integer) | `fpu-ref` (FPU-lifted) |
+|---|---|---|---|
+| spectral mask blur | — (no BIP-encoded blur) | `SkSpectralMaskBlurA8_FwdEuler` (2D 5-point Δt=¼) | `SkSpectralMaskBlurA8_DCT` (eigenmode) |
+| bilateral A8 | — | `SkSpectralBilateralBlurA8` (Gaussian range, integer table) | (continuous-Gaussian reference in tests) |
+| bilateral RGBA | `SkSpectralBilateralBlurRGBA8888_BIP` (Phase-9 BIP joint similarity, [-]) | `SkSpectralBilateralBlurRGBA8888` (multi-dim Gaussian) | (would-be-FP-ref hypothetical) |
+| spectral noise | — | direct DCT-III synthesis | (forward-DCT-then-bin-energy as a sanity proxy) |
+
+Some cells are empty; that's fine. The discipline isn't "you must have
+exactly three" — it's "more than one, parity-tested, with the why
+recorded." The empty cells are documentation: where a backend doesn't
+exist for a primitive, the parity story is correspondingly thinner,
+and that's a known limitation.

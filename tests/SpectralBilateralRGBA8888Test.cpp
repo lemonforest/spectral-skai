@@ -19,6 +19,7 @@
 
 #include "include/private/base/SkTemplates.h"
 #include "src/core/SkSpectralBilateral.h"
+#include "tests/SkSpectralParity.h"
 #include "tests/Test.h"
 
 #include <algorithm>
@@ -29,7 +30,8 @@
 
 namespace {
 
-// Pack (R, G, B, A) bytes in the order the primitive expects.
+// Pack (R, G, B, A) bytes — kept here for the gradient-ramp test below
+// where we want a per-column varying value rather than a uniform fill.
 void put_pixel(uint8_t* row, int x, int r, int g, int b, int a) {
     uint8_t* p = row + x * 4;
     p[0] = static_cast<uint8_t>(r);
@@ -38,51 +40,13 @@ void put_pixel(uint8_t* row, int x, int r, int g, int b, int a) {
     p[3] = static_cast<uint8_t>(a);
 }
 
-void make_uniform(uint8_t* m, int w, int h, int r, int g, int b, int a) {
-    for (int y = 0; y < h; ++y) {
-        for (int x = 0; x < w; ++x) {
-            put_pixel(m + y * w * 4, x, r, g, b, a);
-        }
-    }
-}
-
-void make_color_step_edge(uint8_t* m, int w, int h,
-                           int leftR, int leftG, int leftB, int leftA,
-                           int rightR, int rightG, int rightB, int rightA) {
-    for (int y = 0; y < h; ++y) {
-        for (int x = 0; x < w; ++x) {
-            const bool right = x >= w / 2;
-            put_pixel(m + y * w * 4, x,
-                      right ? rightR : leftR,
-                      right ? rightG : leftG,
-                      right ? rightB : leftB,
-                      right ? rightA : leftA);
-        }
-    }
-}
-
-// Max horizontal jump in the red channel — useful for measuring
-// edge-sharpness of a vertical color step.
-int max_red_step(const uint8_t* m, int w, int h) {
-    int g = 0;
-    for (int y = 0; y < h; ++y) {
-        const uint8_t* row = m + y * w * 4;
-        for (int x = 0; x + 1 < w; ++x) {
-            const int d = std::abs(static_cast<int>(row[(x + 1) * 4])
-                                 - static_cast<int>(row[x * 4]));
-            g = std::max(g, d);
-        }
-    }
-    return g;
-}
-
 }  // namespace
 
 DEF_TEST(SpectralBilateralRGBA_FlatRegion, reporter) {
     constexpr int W = 32, H = 32;
     skia_private::AutoTMalloc<uint8_t> src(W * H * 4);
     skia_private::AutoTMalloc<uint8_t> dst(W * H * 4);
-    make_uniform(src.get(), W, H, 100, 150, 200, 255);
+    SkSpectralParity::MakeUniformRGBA(src.get(), W, H, 100, 150, 200, 255);
 
     SkSpectralBilateralBlurRGBA8888(W, H,
                                     src.get(), SkToSizeT(W) * 4,
@@ -114,7 +78,7 @@ DEF_TEST(SpectralBilateralRGBA_ColorEdgePreserved, reporter) {
     constexpr int W = 64, H = 16;
     skia_private::AutoTMalloc<uint8_t> src(W * H * 4);
     skia_private::AutoTMalloc<uint8_t> dst(W * H * 4);
-    make_color_step_edge(src.get(), W, H,
+    SkSpectralParity::MakeColorStepEdgeRGBA(src.get(), W, H,
                           /*left=*/255, 0, 0, 255,
                           /*right=*/0, 0, 255, 255);
 
@@ -124,8 +88,8 @@ DEF_TEST(SpectralBilateralRGBA_ColorEdgePreserved, reporter) {
                                     /*sigmaSpatial=*/4.0,
                                     /*sigmaRange=*/16.0);
 
-    const int srcStep = max_red_step(src.get(), W, H);  // = 255
-    const int dstStep = max_red_step(dst.get(), W, H);
+    const int srcStep = SkSpectralParity::MaxHorizontalGradientChannel(src.get(), W, H, /*R=*/0);  // = 255
+    const int dstStep = SkSpectralParity::MaxHorizontalGradientChannel(dst.get(), W, H, /*R=*/0);
     std::fprintf(stderr,
         "[bilateral-rgba-edge] red-step src=%d dst=%d "
         "(σ_spatial=4 σ_range=16)\n",
@@ -143,7 +107,7 @@ DEF_TEST(SpectralBilateralRGBA_GaussianLimitSmearsEdge, reporter) {
     constexpr int W = 64, H = 16;
     skia_private::AutoTMalloc<uint8_t> src(W * H * 4);
     skia_private::AutoTMalloc<uint8_t> dst(W * H * 4);
-    make_color_step_edge(src.get(), W, H,
+    SkSpectralParity::MakeColorStepEdgeRGBA(src.get(), W, H,
                           255, 0, 0, 255,
                           0, 0, 255, 255);
 
@@ -153,7 +117,7 @@ DEF_TEST(SpectralBilateralRGBA_GaussianLimitSmearsEdge, reporter) {
                                     /*sigmaSpatial=*/4.0,
                                     /*sigmaRange=*/1e6);
 
-    const int dstStep = max_red_step(dst.get(), W, H);
+    const int dstStep = SkSpectralParity::MaxHorizontalGradientChannel(dst.get(), W, H, /*R=*/0);
     std::fprintf(stderr,
         "[bilateral-rgba-glimit] σ_range=1e6 red-step dst=%d (should be small)\n",
         dstStep);
@@ -172,7 +136,7 @@ DEF_TEST(SpectralBilateralRGBA_BIP_FlatRegion, reporter) {
     constexpr int W = 32, H = 32;
     skia_private::AutoTMalloc<uint8_t> src(W * H * 4);
     skia_private::AutoTMalloc<uint8_t> dst(W * H * 4);
-    make_uniform(src.get(), W, H, 100, 150, 200, 255);
+    SkSpectralParity::MakeUniformRGBA(src.get(), W, H, 100, 150, 200, 255);
 
     SkSpectralBilateralBlurRGBA8888_BIP(W, H,
                                          src.get(), SkToSizeT(W) * 4,
@@ -210,7 +174,7 @@ DEF_TEST(SpectralBilateralRGBA_BIP_VsGaussianOnEdge, reporter) {
     skia_private::AutoTMalloc<uint8_t> src(W * H * 4);
     skia_private::AutoTMalloc<uint8_t> dstGauss(W * H * 4);
     skia_private::AutoTMalloc<uint8_t> dstBIP(W * H * 4);
-    make_color_step_edge(src.get(), W, H,
+    SkSpectralParity::MakeColorStepEdgeRGBA(src.get(), W, H,
                           255, 0, 0, 255,
                           0, 0, 255, 255);
 
@@ -224,9 +188,9 @@ DEF_TEST(SpectralBilateralRGBA_BIP_VsGaussianOnEdge, reporter) {
                                          dstBIP.get(),  SkToSizeT(W) * 4,
                                          /*sigmaSpatial=*/4.0);
 
-    const int srcStep   = max_red_step(src.get(),      W, H);
-    const int gaussStep = max_red_step(dstGauss.get(), W, H);
-    const int bipStep   = max_red_step(dstBIP.get(),   W, H);
+    const int srcStep   = SkSpectralParity::MaxHorizontalGradientChannel(src.get(),      W, H, /*R=*/0);
+    const int gaussStep = SkSpectralParity::MaxHorizontalGradientChannel(dstGauss.get(), W, H, /*R=*/0);
+    const int bipStep   = SkSpectralParity::MaxHorizontalGradientChannel(dstBIP.get(),   W, H, /*R=*/0);
     std::fprintf(stderr,
         "[bilateral-rgba-bip-edge] red-step src=%d gauss=%d bip=%d\n",
         srcStep, gaussStep, bipStep);

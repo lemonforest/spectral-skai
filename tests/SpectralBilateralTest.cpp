@@ -27,6 +27,7 @@
 #include "src/core/SkMask.h"
 #include "src/core/SkSpectralBilateral.h"
 #include "src/core/SkSpectralBlur.h"
+#include "tests/SkSpectralParity.h"
 #include "tests/Test.h"
 
 #include <algorithm>
@@ -35,40 +36,11 @@
 #include <cstdio>
 #include <cstring>
 
-namespace {
-
-void make_uniform(uint8_t* m, int w, int h, uint8_t value) {
-    std::memset(m, value, SkToSizeT(w) * SkToSizeT(h));
-}
-
-void make_step_edge(uint8_t* m, int w, int h) {
-    // Vertical step at x = w/2.
-    for (int y = 0; y < h; ++y) {
-        for (int x = 0; x < w; ++x) {
-            m[y * w + x] = (x < w / 2) ? 0 : 255;
-        }
-    }
-}
-
-int max_horizontal_gradient(const uint8_t* m, int w, int h) {
-    int g = 0;
-    for (int y = 0; y < h; ++y) {
-        const uint8_t* row = m + y * w;
-        for (int x = 0; x + 1 < w; ++x) {
-            g = std::max(g, std::abs(static_cast<int>(row[x + 1])
-                                   - static_cast<int>(row[x])));
-        }
-    }
-    return g;
-}
-
-}  // namespace
-
 DEF_TEST(SpectralBilateralFlatRegion, reporter) {
     // Uniform A8 mask should be invariant under any (σ_spatial, σ_range).
     constexpr int W = 32, H = 32;
     skia_private::AutoTMalloc<uint8_t> srcImg(W * H);
-    make_uniform(srcImg.get(), W, H, 128);
+    SkSpectralParity::MakeUniformA8(srcImg.get(), W, H, 128);
     SkMask src(srcImg.get(), SkIRect::MakeWH(W, H), SkToU32(W),
                SkMask::kA8_Format);
 
@@ -166,7 +138,7 @@ DEF_TEST(SpectralBilateralEdgePreservation, reporter) {
     // Step-edge mask: bilateral preserves it; plain heat equation smears it.
     constexpr int W = 64, H = 32;
     skia_private::AutoTMalloc<uint8_t> srcImg(W * H);
-    make_step_edge(srcImg.get(), W, H);
+    SkSpectralParity::MakeVerticalStepEdgeA8(srcImg.get(), W, H);
     SkMask src(srcImg.get(), SkIRect::MakeWH(W, H), SkToU32(W),
                SkMask::kA8_Format);
 
@@ -178,11 +150,11 @@ DEF_TEST(SpectralBilateralEdgePreservation, reporter) {
     SkSpectralMaskBlurA8_FwdEuler(sigmaSpatial, sigmaSpatial,
                                   src, &dstHeat);
 
-    const int gradBefore   = max_horizontal_gradient(srcImg.get(), W, H);
-    const int gradBilateral= max_horizontal_gradient(dstBilateral.image(),
+    const int gradBefore   = SkSpectralParity::MaxHorizontalGradientA8(srcImg.get(), W, H);
+    const int gradBilateral= SkSpectralParity::MaxHorizontalGradientA8(dstBilateral.image(),
                                                       dstBilateral.fBounds.width(),
                                                       dstBilateral.fBounds.height());
-    const int gradHeat     = max_horizontal_gradient(dstHeat.image(),
+    const int gradHeat     = SkSpectralParity::MaxHorizontalGradientA8(dstHeat.image(),
                                                       dstHeat.fBounds.width(),
                                                       dstHeat.fBounds.height());
 

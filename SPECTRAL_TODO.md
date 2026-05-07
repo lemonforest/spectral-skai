@@ -315,11 +315,31 @@ The framework's `bip` / `c` / `fpu-ref` discipline. We have FwdEuler
 (integer-ALU stage) and DCT (FPU-lifted stage), but no separate `bip`
 backend yet — the Phase-9 BIP machinery is in place but not consumed.
 
-- [ ] Add a third path that uses `SkPhase9BIP` to encode pixel state and
-      `SkApplyLatticeHeatKernel` to evolve. This is research-flavored —
-      the BIP encoding doesn't naturally produce blur output, but it
-      could drive an *adaptive* blur where local resonance modulates
-      the diffusion coefficient. See #9.
+- [x] **Parity scaffolding landed.** `tests/SkSpectralParity.h` —
+      single-header utility namespace with pattern generators
+      (`MakeUniformA8`, `MakeColorStepEdgeRGBA`, etc.), `ParityStats` +
+      `Compare{A8,RGBA}`, edge / roughness metrics, canonical log
+      format. Refactored `SpectralBilateralTest.cpp` and
+      `SpectralBilateralRGBA8888Test.cpp` as the demonstration; output
+      is byte-identical to before. New primitives ship with ≥ 2
+      backends + a parity test using these helpers. See
+      SPECTRAL_PROGRESS.md §12.
+- [-] **A separate BIP backend for blur (heat equation).** Considered:
+      the blur path's "first stage" is integer-ALU 2D 5-point at
+      Δt=1/4, which doesn't naturally take a BIP encoding (the BIP
+      vocabulary is for state-dependent edge weights, not the linear
+      heat operator). The bilateral path's BIP variant exists and was
+      tested in §11.2 — it wasn't a meaningful improvement on the
+      Gaussian range kernel for our colour-edge tests. *Decided
+      against* a parallel BIP-encoded blur — there's no operator the
+      BIP encoding adds.
+- [ ] Migrate the remaining test files
+      (`SpectralBlurParityTest.cpp`, `SpectralFormatCoverageTest.cpp`,
+      `SpectralAnisotropicTest.cpp`, `SpectralErrorModeTest.cpp`,
+      `SpectralNoiseTest.cpp`, `SkBilateralImageTest.cpp`,
+      `SkBilateralMaskFilterTest.cpp`, `SkSpectralNoiseShaderTest.cpp`)
+      to use `SkSpectralParity` helpers. Incremental — done as files
+      are touched, not a forced sweep.
 
 ### 14. GMs
 Once the spectral path is enabled by default for any primitive, the
