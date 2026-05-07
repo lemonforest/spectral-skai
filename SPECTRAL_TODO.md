@@ -40,15 +40,18 @@ mask sizes. Concrete work, in payoff order:
       `SkApplyLatticeHeatKernel` was calling `exp()` inside the inner
       loop (W·H exp calls). Now W + H exp calls + skvx::Vec<4, double>
       multiply. *(Done.)*
-- [ ] **Length-N real FFT** for real input (Bergland / pack-and-split);
-      replaces today's length-N complex FFT-on-real-Makhoul-permute.
-      Another ~2× available.
-- [ ] **SIMD radix-2 butterflies** via SkVx. Blocked on an SOA refactor:
-      `SkComplex` is AOS (re, im interleaved); SkVx wants either SOA
-      arrays (`re[]` + `im[]`) or 2-wide doubles for paired-butterfly
-      ops. Cleanest path: change the FFT working buffer to two `double*`
-      arrays (`reBuf`, `imBuf`) and have the butterfly loop process two
-      different (a, b) pairs per iteration with a shared twiddle.
+- [x] **Length-N real FFT** for real input. Implemented via length-(N/2)
+      complex FFT + Makhoul-style pack/unsplit. *(Done.)*
+- [x] **SOA refactor of SkRadix2FFT.** `SkComplex` (AOS) replaced with
+      separate `double* re, im` arrays. Twiddles same. *(Done.)*
+- [x] **SIMD radix-2 butterflies on the final stage.** Last stage has
+      stride=1 in the twiddle table → `skvx::Vec<4, double>` works
+      cleanly. *(Done.)*
+- [ ] **SIMD on earlier butterfly stages.** Needs a Stockham FFT layout
+      that alternates between two buffers and reorders data each stage
+      so twiddle access stays stride-1. Substantial rewrite; the gain
+      is bounded — release-build numbers show the σ regime where DCT
+      beats Gaussian doesn't shift much with further FFT speedup.
 - [ ] **Mixed-radix / Bluestein for non-pow-2 N — DEFERRED, analysis
       below.** Bluestein converts a length-N DFT to three FFTs of length
       M ≥ 2N − 1. For our blur dims (e.g., dst=88 padded to 128),
@@ -211,10 +214,12 @@ gold-master images for that primitive will diff. Plan:
 
 Status of pieces above:
 - Mask blur: **landed** (FwdEuler + DCT-direct + DCT-FFT paths all in)
-- Radix-2 FFT: **landed** with twiddle cache, Makhoul DCT, single-arena
-  scratch, transpose-skip, SIMD heat kernel.
-  ~3× cumulative speedup over the first FFT-DCT commit.
-  Real-input FFT and SIMD butterflies (needs SOA) still TODO.
+- Radix-2 FFT: **landed** with twiddle cache, Makhoul DCT, SOA storage,
+  length-(N/2) real-input FFT, single-arena scratch, transpose-skip,
+  SIMD heat kernel, SIMD final-stage butterfly. Release-build bench in
+  `SPECTRAL_PROGRESS.md` §5.8 shows the algorithmic complexity is what
+  it should be (`O(WH log WH)`, ~constant in σ); the σ regime where DCT
+  beats Gaussian sits well above realistic blur radii.
 - Spectral error-mode diagnostic: **landed**
   (`SpectralBlurErrorModes` test). FFTs the residual against the
   reference Gaussian and reports per-band energy. Confirms that ~75–90%

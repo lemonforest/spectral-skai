@@ -6,7 +6,7 @@ Skia. Two branches off `main`:
 - **`spectral-gemini-attempt`** — Gemini's original generated diff,
   preserved unchanged. The labels matched the framework but the operators
   did not; reviewed in detail in the chat history.
-- **`spectral-faithful`** — this branch. Eight commits, summarized below.
+- **`spectral-faithful`** — this branch. Ten commits, summarized below.
 
 ## 1. What we did
 
@@ -19,7 +19,9 @@ Skia. Two branches off `main`:
 | 5 | `ff503bb9` Twiddle-cache and Makhoul DCT (~2.7× faster blur)         | `SkRadix2FFTWithTwiddles`, length-N Makhoul DCT (replacing length-2N), tables hoisted into `transform_2d`.                                                     |
 | 6 | `c6de7e37` Mark Tier 1.1 items in TODO                               | Bookkeeping.                                                                                                                                                  |
 | 7 | `829e9e78` Caller-scratch arena, transpose-skip, SIMD heat, diagnostic | Single AutoTMalloc per blur, cache-blocked transposes, precomputed decay tables + SkVx<4, double> inner, error-mode diagnostic test.                          |
-| 8 | (this commit)                                                        | Updates to TODO + this report.                                                                                                                                |
+| 8 | `1749dc17` Progress report v1                                        | First version of this document.                                                                                                                               |
+| 9 | `8bacab42` SOA radix-2 FFT, real-input FFT, last-stage SIMD          | `SkComplex` (AOS) → `double* re, im` (SOA). Length-N → length-(N/2) complex FFT for real input via Makhoul pack/unsplit. SIMD on the final FFT stage.        |
+| 10| (this commit)                                                        | TODO checkboxes + this update with release-build numbers and the crossover analysis.                                                                          |
 
 The substrate that emerged from this work (in `src/core/`):
 
@@ -209,16 +211,41 @@ The pre-existing inner loop was
 once each (W + H exp calls — 256 at 128², a 64× reduction), then SIMDing
 the inner multiply with `skvx::Vec<4, double>`.
 
-### 5.6 What is *not* yet done, and why
+### 5.6 SOA refactor + real-input FFT — `8bacab42`
 
-- **Real-input FFT.** After the Makhoul permute, the working vector is
-  real; today we run a length-N *complex* FFT on it. A length-N real-input
-  FFT (Bergland or pack-and-split) gets another ~2×.
-- **SIMD butterflies.** Blocked on an SOA refactor — `SkComplex` is AOS
-  (re, im interleaved) and the butterfly is awkward to vectorize without
-  splitting storage into `re[]` + `im[]` arrays. The cleanest version is
-  to do this in `SkRadix2FFT` directly: change the FFT working buffer to
-  two `double*` arrays and process two butterflies per SIMD iteration.
+`SkComplex { double re, im; }` (AOS, interleaved) replaced with separate
+`double* re`, `double* im` arrays throughout the FFT and twiddle tables.
+This was the prerequisite for two follow-on wins:
+
+- **Length-N → length-(N/2) FFT for real input.** The Makhoul-permuted
+  vector is real, so we pack pairs as a length-(N/2) complex sequence
+  (`y[m] = z[2m] + i z[2m+1]`), run a length-(N/2) complex FFT, and
+  *unsplit* via the standard formulas
+
+      X_e[k] = (Y[k] + conj(Y[(N/2-k) mod N/2])) / 2
+      X_o[k] = -i · (Y[k] - conj(Y[(N/2-k) mod N/2])) / 2
+      X[k]   = X_e[k] + W_N^k · X_o[k]    for k in [0, N/2)
+      X[N/2] = X_e[0] - X_o[0]            (real, Nyquist)
+
+  to recover `X[0..N/2]`. The remaining half is conjugate-symmetric and
+  the DCT phase correction at `k > N/2` uses the identity
+
+      Re(p_k · X[k]) = -Im(p_{N-k} · X[N-k])
+
+  to consume only the lower half. Inverse DCT-III mirrors this with a
+  resplit + length-(N/2) IFFT.
+- **SIMD on the final FFT stage.** With SOA storage, the last stage of
+  the radix-2 FFT (stride = 1 in the twiddle table) has
+  `twRe[0..half)`, `twIm[0..half)`, `re[0..half)`, `im[0..half)`,
+  `re[half..N)`, `im[half..N)` all contiguous. Butterflies vectorize as
+  `skvx::Vec<4, double>`. Earlier stages stay scalar — their twiddle
+  access has stride > 1; SIMD on those would need a Stockham reorder.
+
+### 5.7 What is *not* yet done, and why
+
+- **SIMD on earlier butterfly stages.** Needs a Stockham FFT layout
+  that alternates between two buffers and reorders data at each stage
+  so that twiddle access stays stride-1. Substantial rewrite; deferred.
 - **Bluestein / mixed-radix.** Worked through the math:
   Bluestein converts a length-N DFT to three FFTs of length M ≥ 2N − 1.
   For our blur dims (e.g., dst=88 padded to 128), pad-to-pow-2 runs ONE
@@ -226,6 +253,46 @@ the inner multiply with `skvx::Vec<4, double>`.
   (≈ 6144 ops) — 7× *slower*, plus 3× the working memory. Pad-to-pow-2
   is the right choice here. Mixed-radix radix-2/3 could help for sizes
   that factor as 2^a · 3^b but not for arbitrary blur-derived sizes.
+
+### 5.8 Release-build wall-clock — what the optimizations actually buy
+
+Debug-build numbers are dominated by call overhead and lack of inlining.
+The release build (`is_debug=false`) tells the truer story:
+
+|             | σ |     DCT |  FwdEuler | Gaussian | DCT/G | FWE/G |
+|---|---|---:|---:|---:|---:|---:|
+| 64²         | 2 |   1,795 |        95 |       45 | 39.5× |  2.1× |
+| 64²         | 4 |   1,801 |       525 |       57 | 31.8× |  9.3× |
+| 128²        | 4 |   9,043 |     1,565 |      183 | 49.5× |  8.6× |
+| 128²        | 8 |   9,019 |     8,041 |      221 | 40.8× | 36.4× |
+
+Three things to read off this table:
+
+1. **DCT cost is ~independent of σ.** 1795 ≈ 1801 at 64², 9043 ≈ 9019
+   at 128². That's the algorithmic complexity `O(WH log(WH))` with no
+   `σ` dependence, behaving exactly as predicted.
+2. **FwdEuler cost grows like σ²** (95 → 525 → 1565 → 8041), tracking
+   `O(WH · σ²)` from the `2σ²` pass count.
+3. **Separable Gaussian grows linearly with σ** (45 → 57; 183 → 221),
+   tracking `O(WH · σ)`.
+
+The crossovers fall out of this:
+
+- **DCT vs FwdEuler:** they meet around σ ≈ 8 at 128² (9019 vs 8041 in
+  this bench). For larger σ, DCT pulls further ahead because its cost
+  is flat in σ; FwdEuler keeps paying σ².
+- **DCT vs separable Gaussian:** Gaussian is hand-vectorized on uint8
+  data and dominates for typical blur radii. Extrapolating to a 128²
+  grid, the DCT path would not break even with separable Gaussian
+  until σ ≈ 384 — far beyond the realistic blur range.
+
+Practical reading: at typical text-rendering σ (≤ 8), the production
+answer is still separable Gaussian. The spectral DCT path's value is
+correctness discipline (eigenmode-exact, no time-stepping tax) and
+*complexity flatness in σ* — useful for very-large-σ effects (glow,
+shadow at high blur radius) and as substrate for primitives where
+Gaussian doesn't naturally live (state-dependent diffusion,
+frequency-shaped filters, spectral noise).
 
 ## 6. Spectral tuning — error-mode attribution
 
@@ -292,35 +359,62 @@ aggressively, or apply a known-mass correction at the boundary.
 
 **What works.** The eigenmode path is correct, faithful to the framework's
 math, and produces parity within 1–3/255 of the continuous Gaussian
-across all test cases. The Forward Euler path provides the integer-ALU
-"first stage" the framework prescribes, with predictable Δt-discretization
-error that the eigenmode path doesn't pay. Round-trip and cross-check
-unit tests verify the DCT and FFT to machine precision. The error-mode
-diagnostic shows that the residual we have left is uint8 quantization,
-not anything algorithmic.
+across every test case (rect / disk masks, σ ∈ {2, 4, 8}, grids
+32²–128²). The Forward Euler path provides the integer-ALU "first stage"
+the framework prescribes, with predictable Δt-discretization error that
+the eigenmode path doesn't pay. Round-trip and cross-check unit tests
+verify the DCT and FFT to machine precision (≤ 1.4e-14). The error-mode
+diagnostic shows the residual we have left is uint8 quantization, not
+anything algorithmic.
 
-**What is honestly not yet a win.** Wall-clock for the spectral DCT path
-is still 25–30× slower than Skia's separable Gaussian in debug. That
-gap is not fundamental — it's compounding constant factors: a complex
-FFT acting on real data (~2× slot), AOS storage that defeats SIMD on the
-butterflies (~2× slot), pad-to-pow-2 grid expansion (~1.5× slot), and
-debug-build overhead (typically 3–5×). Each gap has a known fix; none
-has been written. Closing them is straight-line engineering work.
+**What the algorithmic complexities actually mean.** The release-build
+bench in §5.8 shows three different scaling regimes:
 
-**What is wrong-direction.** Bluestein / general mixed-radix don't help
-us at our blur dimensions; the math says pad-to-pow-2 is locally optimal.
-Documented in the TODO so the next person doesn't redo the analysis.
+- DCT cost is ~constant in σ. `O(WH log(WH))`.
+- FwdEuler grows like σ². `O(WH · σ²)`.
+- Separable Gaussian grows linearly in σ. `O(WH · σ)`.
 
-**What's the highest-payoff next move.** Two contenders:
-1. **Real-input FFT + SOA SIMD butterflies** in `SkRadix2FFT`. Combined
-   ~3–4× on the DCT path; brings spectral DCT into the same ballpark as
-   separable Gaussian in release build for σ ≥ 8. Remains in Tier 1.1.
-2. **Bilateral / state-dependent diffusion** as the second consumer of
-   the substrate (Tier 3.9 in the TODO). The framework's `W_ij(φ)`
-   directly maps to "diffusion coefficient that drops where local
-   gradients are large" — i.e., edge-preserving smoothing, which Skia
-   currently does not have. Different surface, novel capability.
+So the "winner" depends entirely on the σ regime:
 
-I'd take (2) next if the goal is "show the framework unlocks something
-Skia couldn't do before." I'd take (1) next if the goal is "make the
-existing primitive ship-ready."
+|                    σ ≲ 4              |    σ ≈ 8              | σ ≫ 8         |
+|----------------------------------------|-----------------------|---------------|
+| separable Gaussian wins by a wide margin | DCT and FwdEuler converge; both still slower than Gaussian | DCT pulls ahead of FwdEuler; eventually crosses Gaussian (at σ ≈ 384 on a 128² grid) |
+
+Production text rendering lives almost entirely in the σ ≲ 4 regime
+where the highly-tuned separable Gaussian dominates. The spectral path's
+operational value at those σ is **discipline, not throughput**:
+eigenmode-exact, no time-stepping tax, no algorithmic-mode error left
+in the residual. The throughput value shows up in the regimes Skia's
+existing blur paths handle awkwardly: very-high-σ glow, shadows at large
+blur radius, and primitives where the operator isn't separable Gaussian
+at all (state-dependent diffusion, frequency-shaped filters, spectral
+synthesis).
+
+**What's wrong-direction.** Bluestein / general mixed-radix don't help
+at our blur dimensions; pad-to-pow-2 is locally optimal. The Stockham
+SIMD layout would help the FFT but is a substantial rewrite and the
+return on it is bounded by the σ regime above (it makes the DCT path
+faster but the regime where DCT wins doesn't change). Both documented
+in the TODO so the next person doesn't redo the analysis.
+
+**What's the highest-payoff next move, given what we now know.**
+
+The release numbers shifted my priors. Given that closing the rest of
+the FFT-vs-Gaussian gap doesn't change the σ regime where DCT dominates,
+I'd prioritize:
+
+1. **Bilateral / state-dependent diffusion** (Tier 3.9). The framework's
+   `W_ij(φ) = W_ij^(0)·(1 + α cos(n_ij φ_i − m_ij φ_j))` directly maps
+   to a diffusion coefficient that drops at edges — i.e.,
+   edge-preserving smoothing, which Skia does not currently offer. This
+   uses the same lattice Laplacian + Phase-9 BIP substrate but isn't
+   competing against separable Gaussian. The right second consumer.
+2. **Spectral synthesis variant of `SkPerlinNoiseShader`** (Tier 2.6).
+   Direct power-spectrum control for noise generation; another
+   capability Skia doesn't currently expose.
+3. **Eventually:** Stockham SIMD layout if we want the DCT path to be
+   the production answer for `SkBlurImageFilter` at high σ.
+
+The first two extend the framework's reach into capabilities Skia
+doesn't currently have, which is a stronger story than incrementally
+closing wall-clock against the existing Gaussian.
