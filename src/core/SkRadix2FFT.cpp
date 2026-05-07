@@ -7,6 +7,8 @@
 
 #include "src/core/SkRadix2FFT.h"
 
+#include "include/private/base/SkTemplates.h"
+
 #include <algorithm>
 #include <cmath>
 
@@ -14,7 +16,6 @@ namespace {
 
 constexpr double kPi = 3.14159265358979323846;
 
-// Bit-reversal permutation in place (length N must be a power of 2).
 void bit_reverse(SkComplex* x, int N) {
     int j = 0;
     for (int i = 1; i < N; ++i) {
@@ -29,36 +30,48 @@ void bit_reverse(SkComplex* x, int N) {
 
 }  // namespace
 
-void SkRadix2FFT(SkComplex* x, int N, SkFFTDir dir) {
+void SkRadix2FFTComputeTwiddles(int N, SkComplex* tw) {
+    SkASSERT(SkIsPow2(N));
+    SkASSERT(N >= 2);
+    SkASSERT(tw != nullptr);
+    const double base = -2.0 * kPi / N;
+    for (int k = 0; k < N / 2; ++k) {
+        const double ang = base * k;
+        tw[k].re = std::cos(ang);
+        tw[k].im = std::sin(ang);
+    }
+}
+
+void SkRadix2FFTWithTwiddles(SkComplex* x, int N,
+                             const SkComplex* tw, SkFFTDir dir) {
     SkASSERT(SkIsPow2(N));
     SkASSERT(dir == kForwardSkFFTDir || dir == kInverseSkFFTDir);
+    SkASSERT(tw != nullptr || N == 1);
 
+    if (N <= 1) return;
     bit_reverse(x, N);
 
-    // Cooley-Tukey butterflies. At each stage of length L the unit-magnitude
-    // twiddle factor is w = exp(±i·2π/L); we walk it iteratively as
-    // wn ← wn · w to avoid recomputing trig per butterfly.
+    // Cooley-Tukey butterflies. For each stage of length len, we walk the
+    // twiddle table at stride N/len so that twiddle index `k * stride` is
+    // exp(-i · 2π · k / len). Inverse direction reuses the same table
+    // with a per-butterfly sign flip on the imaginary part.
+    const double imSign = (dir == kForwardSkFFTDir) ? 1.0 : -1.0;
     for (int len = 2; len <= N; len <<= 1) {
-        const double ang = static_cast<int>(dir) * 2.0 * kPi / len;
-        const double wRe = std::cos(ang);
-        const double wIm = std::sin(ang);
+        const int half   = len >> 1;
+        const int stride = N / len;
         for (int i = 0; i < N; i += len) {
-            double wnRe = 1.0;
-            double wnIm = 0.0;
-            const int half = len >> 1;
             for (int k = 0; k < half; ++k) {
+                const SkComplex& w = tw[k * stride];
+                const double wRe =          w.re;
+                const double wIm = imSign * w.im;
                 SkComplex& a = x[i + k];
                 SkComplex& b = x[i + k + half];
-                const double tRe = wnRe * b.re - wnIm * b.im;
-                const double tIm = wnRe * b.im + wnIm * b.re;
+                const double tRe = wRe * b.re - wIm * b.im;
+                const double tIm = wRe * b.im + wIm * b.re;
                 b.re = a.re - tRe;
                 b.im = a.im - tIm;
                 a.re += tRe;
                 a.im += tIm;
-                const double newRe = wnRe * wRe - wnIm * wIm;
-                const double newIm = wnRe * wIm + wnIm * wRe;
-                wnRe = newRe;
-                wnIm = newIm;
             }
         }
     }
@@ -70,4 +83,12 @@ void SkRadix2FFT(SkComplex* x, int N, SkFFTDir dir) {
             x[i].im *= inv;
         }
     }
+}
+
+void SkRadix2FFT(SkComplex* x, int N, SkFFTDir dir) {
+    SkASSERT(SkIsPow2(N));
+    if (N <= 1) return;
+    skia_private::AutoTMalloc<SkComplex> tw(N / 2);
+    SkRadix2FFTComputeTwiddles(N, tw.get());
+    SkRadix2FFTWithTwiddles(x, N, tw.get(), dir);
 }

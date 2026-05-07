@@ -50,6 +50,101 @@ void apply_matrix_T(const double* C, const double* x, double* y, int N) {
     }
 }
 
+// ---------------- FFT-based DCT (Makhoul, length-N) ------------------------
+//
+// DCT-II via length-N complex FFT:
+//   z[n]      = x[2n]            for n in [0, N/2)
+//   z[N-1-n]  = x[2n+1]          for n in [0, N/2)
+//   Z         = FFT_N(z)         (z treated as complex with imag = 0)
+//   X[k]      = α_k · Re(p_k · Z[k])     where p_k = exp(-iπk/(2N))
+//
+// DCT-III (inverse):
+//   U[k]      = X[k] / α_k                                 (k in [0, N))
+//   W[k].re   = U[k]
+//   W[k].im   = -U[N - k]                                  (with U[N] = 0)
+//   Z[k]      = conj(p_k) · W[k]         = exp(+iπk/(2N)) · W[k]
+//   z         = IFFT_N(Z)                                  (real-valued)
+//   x[2n]     = z[n]                                       (n in [0, N/2))
+//   x[2n+1]   = z[N-1-n]
+//
+// The FFT twiddles (length N/2) and Makhoul phases p_k (length N) are
+// precomputed at the 2D-transform level and shared across all H row +
+// W column 1D transforms.
+
+// p_k = exp(-iπk/(2N)) for k = 0..N-1.
+void compute_makhoul_phase(int N, SkComplex* p) {
+    SkASSERT(SkIsPow2(N));
+    SkASSERT(N >= 2);
+    SkASSERT(p != nullptr);
+    const double base = -kPi / (2.0 * N);
+    for (int k = 0; k < N; ++k) {
+        const double ang = base * k;
+        p[k].re = std::cos(ang);
+        p[k].im = std::sin(ang);
+    }
+}
+
+void fft_dct2_1d(const double* in, double* out, int N,
+                 const SkComplex* twiddles,
+                 const SkComplex* phase,
+                 SkComplex* work /* length N */) {
+    SkASSERT(SkIsPow2(N));
+    SkASSERT((N & 1) == 0);  // even, follows from pow-2 ≥ 2
+
+    const int half = N >> 1;
+    for (int n = 0; n < half; ++n) {
+        work[n].re         = in[2 * n];     work[n].im         = 0.0;
+        work[N - 1 - n].re = in[2 * n + 1]; work[N - 1 - n].im = 0.0;
+    }
+
+    SkRadix2FFTWithTwiddles(work, N, twiddles, kForwardSkFFTDir);
+
+    const double a0 = std::sqrt(1.0 / N);
+    const double ak = std::sqrt(2.0 / N);
+    for (int k = 0; k < N; ++k) {
+        const double pRe = phase[k].re;
+        const double pIm = phase[k].im;
+        const double re  = pRe * work[k].re - pIm * work[k].im;
+        out[k] = ((k == 0) ? a0 : ak) * re;
+    }
+}
+
+void fft_dct3_1d(const double* in, double* out, int N,
+                 const SkComplex* twiddles,
+                 const SkComplex* phase,
+                 SkComplex* work /* length N */) {
+    SkASSERT(SkIsPow2(N));
+    SkASSERT((N & 1) == 0);
+
+    const double a0 = std::sqrt(1.0 / N);
+    const double ak = std::sqrt(2.0 / N);
+    auto U = [&](int k) -> double {
+        if (k == 0)        return in[0] / a0;
+        if (k >= N)        return 0.0;
+        return in[k] / ak;
+    };
+
+    // W[k] = U[k] - i · U[N-k];  Z[k] = conj(p_k) · W[k] = (cos+i·sin) · W[k].
+    for (int k = 0; k < N; ++k) {
+        const double Ure = U(k);
+        const double Uim = -U(N - k);
+        const double cRe =  phase[k].re;        //  cos(πk/(2N))
+        const double cIm = -phase[k].im;        //  sin(πk/(2N))   (negate because phase = e^{-i·...})
+        work[k].re = cRe * Ure - cIm * Uim;
+        work[k].im = cRe * Uim + cIm * Ure;
+    }
+
+    SkRadix2FFTWithTwiddles(work, N, twiddles, kInverseSkFFTDir);
+
+    const int half = N >> 1;
+    for (int n = 0; n < half; ++n) {
+        out[2 * n]     = work[n].re;
+        out[2 * n + 1] = work[N - 1 - n].re;
+    }
+}
+
+// ---------------- direct path wrappers (own matrix per call) ---------------
+
 void direct_dct2_1d(const double* in, double* out, int N) {
     skia_private::AutoTMalloc<double> C(SkToSizeT(N) * SkToSizeT(N));
     build_dct_matrix(C.get(), N);
@@ -62,105 +157,114 @@ void direct_dct3_1d(const double* in, double* out, int N) {
     apply_matrix_T(C.get(), in, out, N);
 }
 
-// ---------------- FFT-based DCT — fast path when N is a power of 2 ---------
-//
-// Length-2N mirror + complex FFT (Makhoul / Narasimha pattern). Forward:
-//   y[m] = x[m]            for m in [0, N)
-//   y[m] = x[2N-1-m]       for m in [N, 2N)
-//   Y[k] = FFT_{2N}(y)
-//   X_orth[k] = α_k · (1/2) · Re(e^{-iπk/(2N)} · Y[k])
-// Inverse (DCT-III):
-//   U[k]  = X[k] / α_k                       for k in [0, N)
-//   Y[0]  = 2 U[0]
-//   Y[k]  = 2 U[k] · e^{iπk/(2N)}            for k in [1, N)
-//   Y[N]  = 0
-//   Y[2N-k] = conj(Y[k])                     for k in [1, N)
-//   y     = IFFT_{2N}(Y)
-//   x[n]  = y[n]                             for n in [0, N)
+// ---------------- 1D entry points (single-shot, allocates tables) ----------
 
-void fft_dct2_1d(const double* in, double* out, int N) {
-    SkASSERT(SkIsPow2(N));
-    const int M = 2 * N;
-    skia_private::AutoTMalloc<SkComplex> y(M);
-    for (int n = 0; n < N; ++n) { y[n].re = in[n];         y[n].im = 0.0; }
-    for (int n = N; n < M; ++n) { y[n].re = in[2*N-1 - n]; y[n].im = 0.0; }
-
-    SkRadix2FFT(y.get(), M, kForwardSkFFTDir);
-
-    const double a0 = std::sqrt(1.0 / N);
-    const double ak = std::sqrt(2.0 / N);
-    const double piOver2N = kPi / (2.0 * N);
-    for (int k = 0; k < N; ++k) {
-        const double phase = -piOver2N * k;
-        const double cR = std::cos(phase);
-        const double cI = std::sin(phase);
-        const double re = cR * y[k].re - cI * y[k].im;
-        const double alpha = (k == 0) ? a0 : ak;
-        out[k] = alpha * 0.5 * re;
-    }
-}
-
-void fft_dct3_1d(const double* in, double* out, int N) {
-    SkASSERT(SkIsPow2(N));
-    const int M = 2 * N;
-    skia_private::AutoTMalloc<SkComplex> y(M);
-
-    const double a0 = std::sqrt(1.0 / N);
-    const double ak = std::sqrt(2.0 / N);
-    const double piOver2N = kPi / (2.0 * N);
-
-    // k = 0
-    y[0].re = 2.0 * in[0] / a0;
-    y[0].im = 0.0;
-    // k = N (DC of the antisymmetric extension)
-    y[N].re = 0.0;
-    y[N].im = 0.0;
-    for (int k = 1; k < N; ++k) {
-        const double U = in[k] / ak;
-        const double phase = piOver2N * k;
-        const double cR = std::cos(phase);
-        const double cI = std::sin(phase);
-        // Y[k] = 2·U·(cos+i·sin)
-        y[k].re = 2.0 * U * cR;
-        y[k].im = 2.0 * U * cI;
-        // Y[2N-k] = conj(Y[k])
-        y[M - k].re =  y[k].re;
-        y[M - k].im = -y[k].im;
-    }
-
-    SkRadix2FFT(y.get(), M, kInverseSkFFTDir);
-    for (int n = 0; n < N; ++n) out[n] = y[n].re;
-}
-
-// Dispatch wrappers — fast path if N is a power of 2.
 void dct2_1d(const double* in, double* out, int N) {
-    if (SkIsPow2(N)) fft_dct2_1d(in, out, N);
-    else             direct_dct2_1d(in, out, N);
+    if (!SkIsPow2(N) || N < 2) {
+        if (N == 1) { out[0] = in[0]; return; }
+        direct_dct2_1d(in, out, N);
+        return;
+    }
+    skia_private::AutoTMalloc<SkComplex> tw(N / 2);
+    skia_private::AutoTMalloc<SkComplex> ph(N);
+    skia_private::AutoTMalloc<SkComplex> wk(N);
+    SkRadix2FFTComputeTwiddles(N, tw.get());
+    compute_makhoul_phase(N, ph.get());
+    fft_dct2_1d(in, out, N, tw.get(), ph.get(), wk.get());
 }
 
 void dct3_1d(const double* in, double* out, int N) {
-    if (SkIsPow2(N)) fft_dct3_1d(in, out, N);
-    else             direct_dct3_1d(in, out, N);
+    if (!SkIsPow2(N) || N < 2) {
+        if (N == 1) { out[0] = in[0]; return; }
+        direct_dct3_1d(in, out, N);
+        return;
+    }
+    skia_private::AutoTMalloc<SkComplex> tw(N / 2);
+    skia_private::AutoTMalloc<SkComplex> ph(N);
+    skia_private::AutoTMalloc<SkComplex> wk(N);
+    SkRadix2FFTComputeTwiddles(N, tw.get());
+    compute_makhoul_phase(N, ph.get());
+    fft_dct3_1d(in, out, N, tw.get(), ph.get(), wk.get());
 }
 
-// 2D separable transform with the dispatched 1D op.
+// ---------------- 2D dispatch with hoisted tables --------------------------
+//
+// Precompute the FFT twiddles and Makhoul phase tables for W and H once
+// per 2D transform, then reuse across the H row + W column 1D operations.
+
+struct AxisPlan {
+    int N;
+    SkComplex* tw;          // length N/2 (or null when direct path)
+    SkComplex* ph;          // length N
+    bool       useFFT;
+    double*    matrix;      // (N x N) when direct path
+};
+
+void make_axis_plan(int N,
+                    skia_private::AutoTMalloc<SkComplex>& twHolder,
+                    skia_private::AutoTMalloc<SkComplex>& phHolder,
+                    skia_private::AutoTMalloc<double>&    mxHolder,
+                    AxisPlan* plan) {
+    plan->N      = N;
+    plan->useFFT = SkIsPow2(N) && N >= 2;
+    if (plan->useFFT) {
+        twHolder.reset(N / 2);
+        phHolder.reset(N);
+        SkRadix2FFTComputeTwiddles(N, twHolder.get());
+        compute_makhoul_phase(N, phHolder.get());
+        plan->tw = twHolder.get();
+        plan->ph = phHolder.get();
+        plan->matrix = nullptr;
+    } else {
+        mxHolder.reset(SkToSizeT(N) * SkToSizeT(N));
+        build_dct_matrix(mxHolder.get(), N);
+        plan->matrix = mxHolder.get();
+        plan->tw = nullptr;
+        plan->ph = nullptr;
+    }
+}
+
+void apply_dct2_with_plan(const double* in, double* out, const AxisPlan& plan,
+                          SkComplex* work) {
+    if (plan.N == 1) { out[0] = in[0]; return; }
+    if (plan.useFFT) fft_dct2_1d(in, out, plan.N, plan.tw, plan.ph, work);
+    else             apply_matrix(plan.matrix, in, out, plan.N);
+}
+
+void apply_dct3_with_plan(const double* in, double* out, const AxisPlan& plan,
+                          SkComplex* work) {
+    if (plan.N == 1) { out[0] = in[0]; return; }
+    if (plan.useFFT) fft_dct3_1d(in, out, plan.N, plan.tw, plan.ph, work);
+    else             apply_matrix_T(plan.matrix, in, out, plan.N);
+}
+
 void transform_2d(const double* in, double* out, int W, int H,
-                  void (*op)(const double*, double*, int)) {
+                  bool forward) {
     SkASSERT(in != nullptr && out != nullptr);
     SkASSERT(W > 0 && H > 0);
-    skia_private::AutoTMalloc<double> tmp(SkToSizeT(W) * SkToSizeT(H));
-    skia_private::AutoTMalloc<double> col(2 * std::max(W, H));
+
+    skia_private::AutoTMalloc<SkComplex> twW, twH, phW, phH;
+    skia_private::AutoTMalloc<double>    mxW, mxH;
+    AxisPlan planW{}, planH{};
+    make_axis_plan(W, twW, phW, mxW, &planW);
+    make_axis_plan(H, twH, phH, mxH, &planH);
+
+    skia_private::AutoTMalloc<double>    tmp(SkToSizeT(W) * SkToSizeT(H));
+    skia_private::AutoTMalloc<double>    col(2 * std::max(W, H));
+    skia_private::AutoTMalloc<SkComplex> work(std::max(W, H));
     double* colIn  = col.get();
     double* colOut = col.get() + std::max(W, H);
 
+    auto rowOp = forward ? apply_dct2_with_plan : apply_dct3_with_plan;
+
     for (int y = 0; y < H; ++y) {
         for (int x = 0; x < W; ++x) colIn[x] = in[y * W + x];
-        op(colIn, colOut, W);
+        rowOp(colIn, colOut, planW, work.get());
         for (int x = 0; x < W; ++x) tmp[y * W + x] = colOut[x];
     }
     for (int x = 0; x < W; ++x) {
         for (int y = 0; y < H; ++y) colIn[y] = tmp[y * W + x];
-        op(colIn, colOut, H);
+        rowOp(colIn, colOut, planH, work.get());
         for (int y = 0; y < H; ++y) out[y * W + x] = colOut[y];
     }
 }
@@ -180,13 +284,11 @@ void SkDCT3_1d(const double* in, double* out, int N) {
 }
 
 void SkDCT2_2d(const double* in, double* out, int W, int H) {
-    SkASSERT(W > 0 && H > 0);
-    transform_2d(in, out, W, H, dct2_1d);
+    transform_2d(in, out, W, H, /*forward=*/true);
 }
 
 void SkDCT3_2d(const double* in, double* out, int W, int H) {
-    SkASSERT(W > 0 && H > 0);
-    transform_2d(in, out, W, H, dct3_1d);
+    transform_2d(in, out, W, H, /*forward=*/false);
 }
 
 void SkApplyLatticeHeatKernel(double* dctCoeffs,
