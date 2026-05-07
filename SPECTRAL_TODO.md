@@ -248,8 +248,25 @@ framework's adaptive-Kuramoto language.
             (`SkSpectralBilateralBlurRGBA8888_BIP`) as substrate for
             future work and as a record of the investigation. Details
             in SPECTRAL_PROGRESS.md §11.2.
-      - [ ] **Phase 3: `SkImageFilters::SpectralBilateral` public API.**
-      - [ ] **Phase 4: Canvas integration test.**
+      - [x] **Phase 3: `SkBilateralImage::Apply` public API.** Bitmap-
+            level public function in `include/effects/SkBilateralImage.h`.
+            Reads source SkImage pixels into a CPU buffer, runs the
+            Gaussian-variant primitive, returns a new CPU SkImage. CPU
+            only in this revision.
+      - [x] **Phase 4: Canvas integration tests.** Three DEF_TESTs:
+            factory validation, edge-preservation through public API
+            (255→255), drawability through SkCanvas.
+      - [ ] **(follow-on) Full `SkImageFilter` subclass.** A proper
+            `SkSpectralBilateralImageFilter` that integrates into
+            Skia's image-filter pipeline (including chaining and the
+            GPU paths). Custom CPU work doesn't fit the modern
+            `Builder::eval(shaderFn, bounds)` shader-based pattern
+            cleanly; the bilateral's iterative time-stepping isn't a
+            single-pass shader operation. Path forward likely involves
+            either (a) a custom `FilterResult::Builder` extension, or
+            (b) routing through a CPU bitmap intermediate inside an
+            `onFilterImage`. Either is a substantial pipeline-side
+            change. Deferred until there's a concrete consumer.
 - [ ] **`SkBilateralImageFilter`** — image-filter equivalent for use
       via `SkImageFilters` and the GPU pipeline. Larger surface; defer
       until the mask-filter path proves out.

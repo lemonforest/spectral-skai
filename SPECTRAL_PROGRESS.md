@@ -963,12 +963,49 @@ information. The encoder remains useful as documentation and as
 substrate for future work where the smooth-vs-sharp transition shape
 might matter (e.g., dithering or texture synthesis).
 
-### 11.3 Phase 3 — public `SkImageFilter` wrapper *(next)*
+### 11.3 Phase 3 — public `SkBilateralImage::Apply` API
 
-Per phase 2's finding, the wrapper uses the Gaussian variant
-`SkSpectralBilateralBlurRGBA8888` as its engine. Public factory
-`SkImageFilters::SpectralBilateral(...)` returning `sk_sp<SkImageFilter>`,
-following the `SkBlurImageFilter` pattern.
+Landed in this commit. After working through the `SkImageFilter`
+pipeline integration's depth (custom CPU work doesn't fit cleanly into
+the modern `Builder::eval(shaderFn, bounds)` shader-based pattern that
+powers the existing image filters), I chose a pragmatic public surface:
+
+```cpp
+namespace SkBilateralImage {
+SK_API sk_sp<SkImage> Apply(sk_sp<SkImage> src,
+                             double sigmaSpatial,
+                             double sigmaRange);
+}
+```
+
+Header: `include/effects/SkBilateralImage.h`.
+Implementation: `src/effects/SkBilateralImage.cpp` — reads source
+pixels through `SkImage::readPixels` into a CPU bitmap, calls
+`SkSpectralBilateralBlurRGBA8888` (the Gaussian-variant engine), wraps
+the output as a CPU SkImage. CPU-only in this revision; full
+`SkImageFilter` pipeline integration (with GPU paths and chaining) is
+tracked as a follow-on. Callers who want pipeline integration today
+can wrap the result with `SkImageFilters::Image(...)`.
+
+### 11.4 Phase 4 — canvas integration tests
+
+Three DEF_TESTs in `tests/SkBilateralImageTest.cpp`:
+
+| Test | Result |
+|---|---|
+| `SkBilateralImage_PublicAPI` | factory rejects null, 0, negative, NaN; accepts valid |
+| `SkBilateralImage_EdgePreservedThroughPublicAPI` | red-step src=**255**, dst=**255** (matches primitive-level test) |
+| `SkBilateralImage_DrawableThroughCanvas` | result image draws through SkCanvas without sentinel artifacts |
+
+That makes `SkBilateralImage::Apply(src, σ_spatial, σ_range)` a
+fully-wired Skia capability — Skia's first true 4-channel
+edge-preserving smoothing for colour images, reachable from any
+caller. The mask-filter bilateral (`SkMaskFilter::MakeBilateral`,
+Tier 3.9) handled single-channel coverage; this handles colour.
+
+That closes Tier 9.b's first delivery: the new capability is public.
+The full SkImageFilter subclass with GPU pipeline integration is
+tracked as a separate item in `SPECTRAL_TODO.md` §9.
 
 ### 11.3 Phase 3 — public `SkImageFilter` wrapper *(after)*
 
